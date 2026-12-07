@@ -14,11 +14,17 @@ services:
     restart: unless-stopped
 
   airflow:
-    image: apache/airflow:2.9.3-python3.11
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
     container_name: egypt_news_airflow
     depends_on:
       postgres:
         condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - .env
     environment:
       - TZ=Africa/Cairo
       - AIRFLOW__CORE__EXECUTOR=LocalExecutor
@@ -28,6 +34,9 @@ services:
       - AIRFLOW__CORE__LOAD_EXAMPLES=False
       - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=False
       - EGYPT_NEWS_BASE_DIR=/opt/airflow/project
+      - POSTGRES_HOST=host.docker.internal
+      - OLLAMA_HOST=http://host.docker.internal:11434
+      - LLM_BASE_URL=http://host.docker.internal:11434/v1/chat/completions
     volumes:
       - ./dags:/opt/airflow/dags
       - ./:/opt/airflow/project
@@ -40,4 +49,27 @@ services:
       airflow users create --username admin --firstname Egypt --lastname News --role Admin --email admin@example.com --password admin || true &&
       (airflow webserver & airflow scheduler)
       "
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: egypt_news_api
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - .env
+    environment:
+      - TZ=Africa/Cairo
+      - EGYPT_NEWS_BASE_DIR=/app
+      - POSTGRES_HOST=host.docker.internal
+      - OLLAMA_HOST=http://host.docker.internal:11434
+      - LLM_BASE_URL=http://host.docker.internal:11434/v1/chat/completions
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+      - ./web:/app/web
+    ports:
+      - "8000:8000"
     restart: unless-stopped

@@ -1,0 +1,13 @@
+.git
+.vscode
+.qodo
+__pycache__
+*.pyc
+logs/
+data/bronze/
+data/staging/
+*.csv
+*.csv.tmp
+*.txt
+!requirements.txt
+.env

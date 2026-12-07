@@ -501,6 +501,8 @@ def _extract_target_date_from_question(norm_q: str) -> str | None:
 
     # 6. Arabic Weekday ('يوم الخميس' / 'الخميس اللي فات' / 'الجمعه')
     for day_name, target_wd in _ARABIC_WEEKDAYS.items():
+        if day_name == "السبت" and "السبت الممتاز" in clean_q:
+            continue
         if re.search(rf"(?:^|\s)(?:و|ف|ب|ل)?(?:يوم\s+)?{re.escape(day_name)}(?:$|\s)", clean_q):
             days_ago = (today.weekday() - target_wd) % 7
             if days_ago == 0 and any(k in clean_q for k in ("فات", "الماضي", "السابق")):
@@ -1221,6 +1223,10 @@ _GENERIC_QUERY_MODIFIERS = {
     "غدا", "غداً", "بكره", "بكرا", "الان", "الآن", "حاليا", "اخر", "آخر", "اهم", "أهم", "ابرز", "أبرز", "جديد",
     "سوق", "محافظة", "محافظه", "مصر", "تقرير", "بيان", "تصريح", "رسمي", "رسميه",
     "قسم", "قطاع", "مجال",
+    "فيديوهات", "الفيديوهات", "فيديو", "الفيديو", "فديوهات", "الفديوهات", "فديو", "الفديو",
+    "شورتس", "الشورتس", "شورت", "الشورت", "ريلز", "الريلز", "مقاطع", "المقاطع", "مقطع", "يوتيوب", "اليوتيوب",
+    "قناة", "قناه", "القناة", "القناه", "لقناة", "لقناه",
+    "تليجرام", "التليجرام", "تيلجرام", "التيلجرام",
     "عدد", "عددها", "عددهم", "اعداد", "أعداد", "اعدادها", "أعدادها", "اعدادهم", "أعدادهم", "اجمالي", "إجمالي", "احصائيات", "إحصائيات", "احصائيه", "إحصائية",
     "تريند", "التريند", "ترند", "الترند", "تريندات", "التريندات", "ترندات", "الترندات",
     "رائج", "الرائج", "شائع", "الشائع", "متداول", "المتداول", "ضجة", "الضجة",
@@ -1301,23 +1307,29 @@ _COLLOQUIAL_COMMODITY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "مصرف": ("بنوك", "بنك", "مصرف", "مصارف", "مركزي"),
     "بورصة": ("بورصة", "بورصه", "اسهم", "أسهم", "سندات", "تداول"),
     "بورصه": ("بورصة", "بورصه", "اسهم", "أسهم", "سندات", "تداول"),
+    "فاكهه": ("فاكهه", "فواكه"),
+    "فاكهة": ("فاكهه", "فواكه"),
+    "فواكه": ("فاكهه", "فواكه"),
+    "خضار": ("خضراوات", "خضروات", "خضار"),
+    "خضراوات": ("خضراوات", "خضروات", "خضار"),
+    "خضروات": ("خضراوات", "خضروات", "خضار"),
 }
 
 
 def _extract_subject_stems(tokens: set[str]) -> list[str]:
-    """Extract 3+ char Arabic lexical stems for specific entities/subjects (e.g. 'الكفته' -> 'كفته', 'البتنجان' -> 'باذنجان', 'المحلة' -> 'المحله')."""
+    """Extract 3+ char Arabic lexical stems for specific entities/subjects (e.g. 'الكفته' -> 'كفته', 'الفاكهه' -> 'فاكهه')."""
     stems: list[str] = []
     for t in tokens:
         clean = _normalize_arabic_for_match(t)
-        clean = re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف)", "", clean).strip()
+        clean = re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال)", "", clean).strip()
         expanded = False
         for key, variants in _COLLOQUIAL_COMMODITY_SYNONYMS.items():
             norm_key = _normalize_arabic_for_match(key)
-            clean_key = re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف)", "", norm_key).strip()
+            clean_key = re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال)", "", norm_key).strip()
             if clean == clean_key or clean_key in clean:
                 for v in variants:
                     norm_v = _normalize_arabic_for_match(v)
-                    v_stem = re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف)", "", norm_v).strip()
+                    v_stem = re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال)", "", norm_v).strip()
                     if len(v_stem) >= 3 and v_stem not in stems:
                         stems.append(v_stem)
                 expanded = True
@@ -1367,14 +1379,59 @@ def hybrid_retrieve(
         and re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف|ب|ل)", "", t).strip() not in loc_tokens
         and len(t) > 1
     }
+    # Exclude ONLY broad category names (not specific entities/commodities like "الذهب" or "الزمالك")
+    # so broad queries ("أخبار عن الصحة؟") return all category articles while entity queries stay strictly focused.
+    if detected_cat:
+        _broad_cat_words: dict[str, set[str]] = {
+            "صحة": {"صحه", "صحة", "صحي", "صحيه", "صحية"},
+            "اقتصاد": {"اقتصاد", "اقتصادي", "اقتصاديه", "اقتصادية"},
+            "رياضة": {"رياضه", "رياضة", "رياضي", "رياضيه", "رياضية"},
+            "سياسة": {"سياسه", "سياسة", "سياسي", "سياسيه", "سياسية"},
+            "تعليم": {"تعليم", "تعليمي", "تعليميه", "تعليمية"},
+            "حوادث": {"حوادث", "حادث", "حادثه", "حادثة"},
+            "تكنولوجيا": {"تكنولوجيا", "تكنولوجي", "تقنيه", "تقنية"},
+            "فن": {"فن", "فني", "فنيه", "فنية"},
+            "محافظات": {"محافظات", "محافظه", "محافظة"},
+            "دولي": {"دولي", "دوليه", "دولية", "عالمي", "عالميه", "عالمية"},
+        }
+        raw_cat_variants = _broad_cat_words.get(detected_cat, {detected_cat})
+        norm_cat_variants = {_normalize_arabic_for_match(v) for v in raw_cat_variants}
+        norm_cat_variants |= {re.sub(r"^ال", "", v) for v in norm_cat_variants}
+        q_tokens = {
+            t for t in q_tokens
+            if _normalize_arabic_for_match(t) not in norm_cat_variants
+            and re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف|ب|ل)", "", _normalize_arabic_for_match(t)).strip() not in norm_cat_variants
+        }
+        specific_tokens = {
+            t for t in specific_tokens
+            if _normalize_arabic_for_match(t) not in norm_cat_variants
+            and re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف|ب|ل)", "", _normalize_arabic_for_match(t)).strip() not in norm_cat_variants
+        }
+
+    # Detect explicit platform / media-type intent (e.g. "فيديوهات عن التعليم", "أخبار تليجرام")
+    requested_platform: str | None = None
+    _yt_words = {
+        "فيديوهات", "الفيديوهات", "فيديو", "الفيديو", "فديوهات", "الفديوهات", "فديو", "الفديو",
+        "شورتس", "الشورتس", "شورت", "الشورت", "ريلز", "الريلز", "مقاطع", "المقاطع", "مقطع", "يوتيوب", "اليوتيوب",
+    }
+    _tg_words = {"تليجرام", "التليجرام", "تيلجرام", "التيلجرام"}
+    norm_q_words = set(re.sub(r"[؟?!.،,:;]+", " ", norm_q).split())
+    if norm_q_words & _yt_words:
+        requested_platform = "youtube"
+        _plat_strip = _yt_words
+    elif norm_q_words & _tg_words:
+        requested_platform = "telegram"
+        _plat_strip = _tg_words
+    else:
+        _plat_strip = set()
+
+    if _plat_strip:
+        q_tokens = {t for t in q_tokens if _normalize_arabic_for_match(t) not in _plat_strip}
+        specific_tokens = {t for t in specific_tokens if _normalize_arabic_for_match(t) not in _plat_strip}
+
     subject_stems = _extract_subject_stems(specific_tokens)
 
-    # Exclude category and topic words from q_tokens if detected so broad category queries rank cleanly
-    if detected_cat:
-        cat_variants = set(_CATEGORY_SYNONYMS.get(detected_cat, ()))
-        q_tokens = {t for t in q_tokens if t not in cat_variants}
-
-    is_general_top = _is_general_top_news_question(q_tokens, detected_gov, detected_cat, topic_stem, norm_q)
+    is_general_top = (not requested_platform) and _is_general_top_news_question(q_tokens, detected_gov, detected_cat, topic_stem, norm_q)
 
     # Fast path for broad "ما أهم الأخبار الواردة اليوم/امبارح/الخميس؟" queries: return top high-impact Egyptian national alerts directly
     if is_general_top:
@@ -1447,13 +1504,16 @@ def hybrid_retrieve(
             q_vec = []
 
     def _build_where_sql(include_date: bool = True, include_gov: bool = True) -> tuple[str, list[Any]]:
-        c_list = ["1=1"]
-        p_list: list[Any] = []
+        c_list = ["ac.source_name NOT LIKE %s"]
+        p_list: list[Any] = ["%(فيسبوك)%"]
         if include_gov and detected_gov:
             c_list.append("ac.governorate = %s")
             p_list.append(detected_gov)
         if subject_stems:
-            stem_ors = " OR ".join(["(ac.chunk_text ILIKE %s OR aa.title ILIKE %s)" for _ in subject_stems])
+            stem_ors = " OR ".join([
+                "(translate(ac.chunk_text, 'أإآةى', 'اااهي') ILIKE %s OR translate(aa.title, 'أإآةى', 'اااهي') ILIKE %s)"
+                for _ in subject_stems
+            ])
             c_list.append(f"({stem_ors})")
             for s in subject_stems:
                 p_list.extend([f"%{s}%", f"%{s}%"])
@@ -1463,7 +1523,13 @@ def hybrid_retrieve(
         if detected_source:
             c_list.append("ac.source_name ILIKE %s")
             p_list.append(f"%{detected_source}%")
-        if category or (detected_cat and not q_tokens and not topic_stem):
+        if requested_platform == "youtube":
+            c_list.append("aa.canonical_url LIKE %s")
+            p_list.append("%youtube.com%")
+        elif requested_platform == "telegram":
+            c_list.append("aa.canonical_url LIKE %s")
+            p_list.append("https://t.me/%")
+        if (category or detected_cat) and not subject_stems and not topic_stem:
             c_list.append("ac.category = %s")
             p_list.append(category or detected_cat)
         if include_date:
@@ -1482,7 +1548,10 @@ def hybrid_retrieve(
     order_params: list[Any] = []
     order_exprs: list[str] = []
     if subject_stems:
-        stem_cases = " OR ".join(["ac.chunk_text ILIKE %s OR aa.title ILIKE %s" for _ in subject_stems])
+        stem_cases = " OR ".join([
+            "translate(ac.chunk_text, 'أإآةى', 'اااهي') ILIKE %s OR translate(aa.title, 'أإآةى', 'اااهي') ILIKE %s"
+            for _ in subject_stems
+        ])
         order_exprs.append(f"(CASE WHEN ({stem_cases}) THEN 100 ELSE 0 END) DESC")
         for s in subject_stems:
             order_params.extend([f"%{s}%", f"%{s}%"])
@@ -1535,7 +1604,7 @@ def hybrid_retrieve(
                 ORDER BY {order_sql}
                 LIMIT %s;
                 """,
-                params + order_params + [max(60, int(candidate_limit))],
+                params + order_params + [max(120, int(candidate_limit))],
             )
             rows = cur.fetchall()
 
@@ -1579,8 +1648,17 @@ def hybrid_retrieve(
                 )
                 rows = cur.fetchall()
 
-    # Bounded termination: If still no rows, terminate immediately
+    # Bounded termination: If still no rows, try On-Demand Live YouTube Search when user explicitly asked for videos
     if not rows:
+        if requested_platform == "youtube":
+            try:
+                from src.youtube_collector import search_youtube_on_demand
+
+                live_vids = search_youtube_on_demand(question, limit=min(3, top_k))
+                if live_vids:
+                    return live_vids
+            except Exception as yt_err:
+                logger.warning("On-demand live YouTube search error: %s", yt_err)
         return []
 
     # Multi-Channel Retrieval & Reciprocal Rank Fusion (RRF with k=60)
@@ -1652,7 +1730,10 @@ def hybrid_retrieve(
         tone_val = r.get("tone") or ""
         tone_score = 0.15 if ("موضوعي" in tone_val or "تحليلي" in tone_val) else 0.0
         src_val = r.get("source_name") or ""
-        source_score = 0.10 if (src_val in ("اليوم السابع", "المصري اليوم", "القاهرة 24", "الشروق", "مصراوي")) else 0.0
+        source_score = 0.10 if any(
+            trusted in src_val
+            for trusted in ("اليوم السابع", "المصري اليوم", "القاهرة 24", "الشروق", "مصراوي", "العربية", "القاهرة الإخبارية", "إكسترا نيوز", "صدى البلد")
+        ) else 0.0
 
         combined_score = (
             (base_rrf * 10.0)
@@ -1684,7 +1765,6 @@ def hybrid_retrieve(
                 "category": r["category"],
                 "tone": r.get("tone") or "خبري موضوعي",
                 "governorate": r["governorate"],
-                "tone": r.get("tone") or "خبري موضوعي",
                 "published_at": str(r["published_at"] or "")[:16],
                 "canonical_url": r["canonical_url"],
                 "score": combined_score,
@@ -1697,11 +1777,100 @@ def hybrid_retrieve(
             if r["chunk_text"] not in existing["chunks"]:
                 existing["chunks"].append(r["chunk_text"])
 
+    def _diversify_candidates(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Deduplicate near-identical titles and balance sources/platforms on general queries."""
+        if not items:
+            return []
+
+        def _title_sig(art: dict[str, Any]) -> str:
+            t = _normalize_arabic_for_match(art.get("title") or "")
+            # Strip emojis/symbols and collapse whitespace so hourly identical posts match
+            t = re.sub(r"[^\w\s\u0600-\u06FF]", " ", t)
+            t = re.sub(r"\s+", " ", t).strip()
+            return t[:75]
+
+        def _is_telegram(art: dict[str, Any]) -> bool:
+            src = art.get("source_name") or ""
+            url = (art.get("canonical_url") or "").lower()
+            return "(تليجرام)" in src or "t.me/" in url
+
+        selected: list[dict[str, Any]] = []
+        selected_ids: set[int] = set()
+        seen_titles: set[str] = set()
+        source_counts: dict[str, int] = {}
+        telegram_count = 0
+
+        # Pass 1: Strict diversity (unique titles, capped per-source & balanced platforms)
+        if detected_source:
+            max_per_source = top_k
+            max_telegram = top_k
+        elif requested_platform:
+            max_per_source = 2
+            max_telegram = top_k
+        else:
+            max_per_source = 1
+            max_telegram = max(1, min(2, top_k // 2))
+
+        for art in items:
+            if len(selected) >= top_k:
+                break
+            aid = int(art["article_id"])
+            tsig = _title_sig(art)
+            src = (art.get("source_name") or "").strip()
+            is_tg = _is_telegram(art)
+
+            if tsig and tsig in seen_titles:
+                continue
+            if source_counts.get(src, 0) >= max_per_source:
+                continue
+            if is_tg and telegram_count >= max_telegram:
+                continue
+
+            selected.append(art)
+            selected_ids.add(aid)
+            if tsig:
+                seen_titles.add(tsig)
+            source_counts[src] = source_counts.get(src, 0) + 1
+            if is_tg:
+                telegram_count += 1
+
+        # Pass 2: Relaxed backfill if strict diversity returned fewer than top_k
+        # (still skips exact duplicate titles so hourly identical posts never repeat)
+        if len(selected) < top_k:
+            for art in items:
+                if len(selected) >= top_k:
+                    break
+                aid = int(art["article_id"])
+                if aid in selected_ids:
+                    continue
+                tsig = _title_sig(art)
+                if tsig and tsig in seen_titles:
+                    continue
+                src = (art.get("source_name") or "").strip()
+                if not detected_source and source_counts.get(src, 0) >= 2:
+                    continue
+                selected.append(art)
+                selected_ids.add(aid)
+                if tsig:
+                    seen_titles.add(tsig)
+                source_counts[src] = source_counts.get(src, 0) + 1
+
+        return selected
+
     ranked = sorted(scored_by_article.values(), key=lambda x: x["score"], reverse=True)
     if subject_stems:
         matched_articles = [r for r in ranked if r["score"] > 0]
-        return matched_articles[:top_k]
-    return ranked[:top_k]
+        if not matched_articles and requested_platform == "youtube":
+            try:
+                from src.youtube_collector import search_youtube_on_demand
+
+                live_vids = search_youtube_on_demand(question, limit=min(3, top_k))
+                if live_vids:
+                    return live_vids
+            except Exception as yt_err:
+                logger.warning("On-demand live YouTube search error: %s", yt_err)
+        return _diversify_candidates(matched_articles)
+    return _diversify_candidates(ranked)
 
 
 def _extract_verbatim_supporting_quote(item: dict[str, Any], q_tokens: set[str]) -> str:
@@ -1759,8 +1928,8 @@ def _execute_answer_question_with_rag(
     """Internal core engine: Two-stage routing, strict candidate filtering, precision re-ranking, and grounded generation."""
     from src.query_router import route_query
 
-    # Step 1: Two-Stage Query Router & Intent Classifier
-    routed = route_query(question, history=history, allow_llm_fallback=True)
+    # Step 1: Fast deterministic Stage-1 Query Router (avoids redundant 2nd LLM call & wrong category guesses)
+    routed = route_query(question, history=history, allow_llm_fallback=False)
 
     # 1. Chitchat & Conversational fillers (e.g. "عاوز", "أهلاً", "شكراً", "من أنت")
     if routed.intent == "chitchat":
@@ -1851,9 +2020,15 @@ def _execute_answer_question_with_rag(
     }
 
     # If query is a short follow-up without substantive content tokens (e.g. "طب وانبارح؟", "وإمبارح؟", "وفي طنطا؟"),
-    # construct the retrieval question from the carried-over context
+    # construct the retrieval question from the carried-over context — while preserving explicit platform words!
     search_q = core_question
-    if not specific_tokens:
+    _platform_words_check = {
+        "فيديوهات", "الفيديوهات", "فيديو", "الفيديو", "فديوهات", "الفديوهات", "فديو", "الفديو",
+        "شورتس", "الشورتس", "شورت", "الشورت", "ريلز", "الريلز", "مقاطع", "المقاطع", "مقطع",
+        "يوتيوب", "اليوتيوب", "تليجرام", "التليجرام", "تيلجرام", "التيلجرام",
+    }
+    _has_explicit_platform = bool(set(re.sub(r"[؟?!.،,:;]+", " ", norm_q).split()) & _platform_words_check)
+    if not specific_tokens and not _has_explicit_platform:
         ctx_items = []
         if routed.city:
             ctx_items.append(routed.city)
@@ -1898,7 +2073,8 @@ def _execute_answer_question_with_rag(
     # 7. Score & Semantic Match Threshold:
     # If the user asked about a specific subject (e.g. "كفتة", "بتنجان") and NONE of the retrieved articles match,
     # DO NOT return unrelated gold or dollar prices!
-    if specific_tokens and retrieved:
+    is_live_yt = bool(retrieved and retrieved[0].get("relaxation_type") == "youtube_live_search")
+    if specific_tokens and retrieved and not is_live_yt:
         # Check if specific tokens are category terms when a category was detected
         cat_tokens = set()
         if detected_cat:
@@ -1932,6 +2108,17 @@ def _execute_answer_question_with_rag(
         ]
 
         if not valid_retrieved:
+            _yt_q_words = {"فيديوهات", "الفيديوهات", "فيديو", "الفيديو", "فديوهات", "الفديوهات", "فديو", "الفديو", "شورتس", "الشورتس", "شورت", "الشورت", "مقاطع", "المقاطع", "مقطع", "يوتيوب", "اليوتيوب"}
+            if set(re.sub(r"[؟?!.،,:;]+", " ", norm_q).split()) & _yt_q_words:
+                try:
+                    from src.youtube_collector import search_youtube_on_demand
+
+                    live_vids = search_youtube_on_demand(question, limit=3)
+                    if live_vids:
+                        valid_retrieved = live_vids
+                except Exception as yt_err:
+                    logger.warning("On-demand YouTube fallback error: %s", yt_err)
+        if not valid_retrieved:
             sub_display = " ".join(specific_tokens)
             return {
                 "answer": f"عذرًا، لم تتضمن الأخبار والتقارير المرصودة مؤخرًا أي بيانات أو تفاصيل حول «{sub_display}». يمكنك الاستفسار عن موضوعات أخرى أو أسعار السلع التموينية الأساسية والعملات المتوفرة.",
@@ -1940,6 +2127,18 @@ def _execute_answer_question_with_rag(
                 "chunks_used": 0,
             }
         retrieved = valid_retrieved
+
+    if not retrieved:
+        _yt_q_words = {"فيديوهات", "الفيديوهات", "فيديو", "الفيديو", "فديوهات", "الفديوهات", "فديو", "الفديو", "شورتس", "الشورتس", "شورت", "الشورت", "مقاطع", "المقاطع", "مقطع", "يوتيوب", "اليوتيوب"}
+        if set(re.sub(r"[؟?!.،,:;]+", " ", norm_q).split()) & _yt_q_words:
+            try:
+                from src.youtube_collector import search_youtube_on_demand
+
+                live_vids = search_youtube_on_demand(question, limit=3)
+                if live_vids:
+                    retrieved = live_vids
+            except Exception as yt_err:
+                logger.warning("On-demand YouTube fallback error: %s", yt_err)
 
     if not retrieved:
         date_msg = f" بتاريخ <strong>{target_date}</strong>" if target_date else ""
@@ -1997,6 +2196,8 @@ def _execute_answer_question_with_rag(
     elif relaxation_type == "gov_relaxed":
         loc_str = f" عن {detected_gov}" if detected_gov else ""
         disclaimer = f"ℹ️ <em>لم تتوفر أخبار محلية خاصة{loc_str}، وإليك أحدث التغطيات المرصودة عامة:</em><br/><br/>"
+    elif relaxation_type == "youtube_live_search":
+        disclaimer = "🎬 <em>نتائج مباشرة من يوتيوب:</em><br/><br/>"
 
     # Fast path for general top news queries (returns instant verified facts in < 0.2s without LLM latency):
     is_general_top = _is_general_top_news_question(q_tokens, detected_gov, detected_cat, topic_stem, norm_q)
@@ -2054,8 +2255,8 @@ def _execute_answer_question_with_rag(
     else:
         task_instruction = (
             f"سؤال المستخدم: {question}\n"
-            f"أجب باللغة العربية الفصحى بدقة والتزام تام بالبيانات والأخبار أعلاه فقط وفق تعليمات المستخدم، "
-            f"مع وضع رقم المرجع [1] أو [2] واسم الصحيفة أمام كل خبر تدعمه:"
+            f"أجب باللغة العربية الفصحى بدقة والتزام تام بالأخبار أعلاه فقط؛ لخّص أهم 3 إلى 5 أخبار ذات صلة في نقاط موجزة، "
+            f"مع وضع رقم المرجع [1]، [2]، [3]... واسم المصدر أمام كل نقطة:"
         )
 
     user_prompt = f"<context>\n{context_str}\n</context>\n\n{task_instruction}"
@@ -2068,9 +2269,9 @@ def _execute_answer_question_with_rag(
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.1,
-        "max_tokens": 260,
+        "max_tokens": 340,
         "options": {
-            "num_predict": 260,
+            "num_predict": 340,
             "num_ctx": 2048,
             "temperature": 0.1,
         },
@@ -2125,9 +2326,9 @@ def _execute_answer_question_with_rag(
         logger.warning("LLM call timed out or failed (%s), using instant extractive synthesis", e)
         clean_answer = ""
 
+    is_price_q = any(w in norm_q.split() for w in ("سعر", "اسعار", "أسعار", "كام", "تكلفه", "تكلفة"))
     if not clean_answer:
         fallback_lines = []
-        is_price_q = any(w in norm_q.split() for w in ("سعر", "اسعار", "أسعار", "كام", "تكلفه", "تكلفة"))
         subject_stems = _extract_subject_stems(specific_tokens) if specific_tokens else []
         for idx, item in enumerate(retrieved[:effective_k], start=1):
             src = item.get("source_name") or "المصدر"
@@ -2135,13 +2336,16 @@ def _execute_answer_question_with_rag(
             summary = (item.get("summary_generated") or "").strip()
             title_norm = _normalize_arabic_for_match(title)
             title_has_subject = any(s in title_norm for s in subject_stems) if subject_stems else False
-            quote = title if title_has_subject else (summary or title)
+            if is_price_q and summary and not re.search(r"\d", title) and re.search(r"\d", summary):
+                quote = summary
+            else:
+                quote = title if title_has_subject else (summary or title)
             quote = re.sub(r"^.+?:\s*", "", quote).strip()
             c_text = " ".join(item.get("chunks", []) or [item.get("chunk_text", "")])
             has_price_data = any(w in c_text or w in quote or w in title for w in ("جنيه", "قرش", "شراء", "بيع", "للكيلو", "للطن", "للقرص", "سعر", "اسعار"))
             if is_price_q and not has_price_data and specific_tokens:
                 sub_display = " ".join(specific_tokens)
-                quote = f"لم ترصد التقارير الاقتصادية مؤخرًا أسعارًا رسمية لـ «{sub_display}»، بينما تضمنت الأخبار الرقابية: {title}"
+                quote = f"عذرًا، لم تتضمن الأخبار أسعارًا رسمية لـ «{sub_display}»، بينما تضمنت الأخبار الرقابية: {title}"
             fallback_lines.append(f"• <strong>[{idx}] {src}:</strong> {quote}")
         return {
             "answer": disclaimer + "<br/><br/>".join(fallback_lines),
@@ -2176,11 +2380,70 @@ def _execute_answer_question_with_rag(
     )
     is_negative = any(sig in clean_answer for sig in negative_signals)
     if is_negative:
+        # False-Abstention Guard: If the user asked a non-price query and retrieved articles
+        # literally mention the requested city OR subject stems, recover with grounded extractive
+        # bullets instead of a false 3B LLM apology.
+        target_city = getattr(routed, "city", None)
+        recovered_items: list[dict[str, Any]] = []
+        if retrieved and not is_price_q:
+            if target_city:
+                norm_target_city = _normalize_arabic_for_match(target_city)
+                recovered_items = [
+                    r for r in retrieved[:effective_k]
+                    if norm_target_city in _normalize_arabic_for_match(
+                        f"{r.get('title', '')} {r.get('summary_generated', '')} {' '.join(r.get('chunks') or [])}"
+                    )
+                ]
+            elif specific_tokens:
+                guard_stems = _extract_subject_stems(specific_tokens)
+                if guard_stems:
+                    recovered_items = [
+                        r for r in retrieved[:effective_k]
+                        if any(
+                            s in _normalize_arabic_for_match(
+                                f"{r.get('title', '')} {r.get('summary_generated', '')}"
+                            )
+                            for s in guard_stems
+                        )
+                    ]
+        if recovered_items:
+            rec_lines = []
+            rec_sources = []
+            for idx, item in enumerate(recovered_items, start=1):
+                src = item["source_name"]
+                quote = (item.get("summary_generated") or item["title"]).strip()
+                rec_lines.append(f"• <strong>[{idx}] {src}:</strong> {quote}")
+                rec_sources.append(
+                    {
+                        "ref_index": idx,
+                        "cited_in_answer": True,
+                        "article_id": item["article_id"],
+                        "title": item["title"],
+                        "source_name": src,
+                        "category": item["category"],
+                        "tone": item.get("tone") or "خبري موضوعي",
+                        "governorate": item["governorate"],
+                        "published_at": item.get("published_at"),
+                        "supporting_quote": quote[:200],
+                        "canonical_url": item["canonical_url"],
+                        "score": round(item["score"], 3),
+                    }
+                )
+            return {
+                "answer": "<br/><br/>".join(rec_lines),
+                "sources": rec_sources,
+                "cited_indices": list(range(1, len(rec_sources) + 1)),
+                "chunks_used": len(rec_sources),
+            }
+
         cleaned_neg = re.sub(r"\[\d+\]", "", clean_answer)
         cleaned_neg = re.sub(r"•\s*<strong>\[\d+\]</strong>.*?(?:<br/>|$)", "", cleaned_neg)
         cleaned_neg = re.sub(r"(?:<br\s*/?>)+", "<br/>", cleaned_neg).strip()
+        final_neg = cleaned_neg or clean_answer
+        if final_neg and "عذرًا" not in final_neg and "عذرا" not in final_neg:
+            final_neg = f"عذرًا، {final_neg}"
         return {
-            "answer": cleaned_neg or clean_answer,
+            "answer": final_neg,
             "sources": [],
             "cited_indices": [],
             "chunks_used": 0,

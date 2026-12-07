@@ -764,3 +764,177 @@ def rag_sync() -> dict[str, Any]:
     return sync_rag_chunks_and_embeddings()
 
 
+@app.get("/api/shorts")
+@app.get("/api/youtube")
+def get_youtube_shorts(
+    q: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+    video_type: str | None = Query(default=None),
+    limit: int = Query(default=60, ge=1, le=500),
+) -> dict[str, Any]:
+    """Return ingested YouTube videos (Shorts + Long Videos) with video_id, thumbnails, and Gold analysis."""
+    if video_type == "short":
+        clauses = ["aa.canonical_url LIKE 'https://www.youtube.com/shorts/%%'"]
+    elif video_type == "video":
+        clauses = ["aa.canonical_url LIKE 'https://www.youtube.com/watch?v=%%'"]
+    else:
+        clauses = [
+            "(aa.canonical_url LIKE 'https://www.youtube.com/shorts/%%' "
+            "OR aa.canonical_url LIKE 'https://www.youtube.com/watch?v=%%')"
+        ]
+    params: list[Any] = []
+    if q and q.strip():
+        like_pat = f"%{q.strip()}%"
+        clauses.append("(aa.title ILIKE %s OR aa.summary_generated ILIKE %s)")
+        params.extend([like_pat, like_pat])
+    if source and source.strip():
+        clauses.append("aa.source_name = %s")
+        params.append(source.strip())
+    where_sql = "WHERE " + " AND ".join(clauses)
+
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                aa.id,
+                aa.canonical_url,
+                aa.source_name,
+                aa.title,
+                aa.published_at,
+                aa.category,
+                aa.tone,
+                aa.summary_generated,
+                cia.impact_label,
+                cia.impact_level
+            FROM analyzed_articles aa
+            LEFT JOIN country_impact_assessments cia
+                ON cia.article_id = aa.id AND cia.country_code = 'EG'
+            {where_sql}
+            ORDER BY aa.published_at DESC NULLS LAST, aa.id DESC
+            LIMIT %s;
+            """,
+            params + [limit],
+        )
+        rows = []
+        for r in cur.fetchall():
+            item = dict(r)
+            url = item.get("canonical_url") or ""
+            if "/shorts/" in url:
+                vid_id = url.rstrip("/").split("/")[-1].split("?")[0]
+                vtype = "short"
+            elif "v=" in url:
+                vid_id = url.split("v=")[-1].split("&")[0]
+                vtype = "video"
+            else:
+                vid_id = ""
+                vtype = "video"
+            item["video_id"] = vid_id
+            item["video_type"] = vtype
+            item["thumbnail_url"] = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else ""
+            rows.append(item)
+    return {"total": len(rows), "shorts": rows, "videos": rows}
+
+
+@app.post("/api/admin/ingest-shorts")
+def admin_ingest_shorts(
+    limit: int = 5,
+    use_whisper: bool = True,
+    use_llm: bool = True,
+    include_open_discovery: bool = True,
+    discovery_limit: int = 3,
+    include_long_videos: bool = True,
+) -> dict[str, Any]:
+    """Ingest latest YouTube news (Shorts + Long Videos from registered channels + open discovery)."""
+    from src.youtube_collector import run_youtube_shorts_pipeline
+    res = run_youtube_shorts_pipeline(
+        limit_per_channel=limit,
+        use_whisper_fallback=use_whisper,
+        use_llm_analysis=use_llm,
+        include_open_discovery=include_open_discovery,
+        discovery_limit_per_query=discovery_limit,
+        include_long_videos=include_long_videos,
+    )
+    return {"status": "success", "results": res}
+
+
+@app.get("/api/social")
+def get_social_news(
+    platform: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=60, ge=1, le=500),
+) -> dict[str, Any]:
+    """Return ingested Social Media news (Telegram, Reddit, Google News / Social RSS)."""
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if platform == "telegram":
+        clauses.append("(aa.canonical_url LIKE 'https://t.me/%%' OR aa.source_name LIKE '%%(تليجرام)%%')")
+    elif platform == "reddit":
+        clauses.append("(aa.canonical_url LIKE 'https://www.reddit.com/%%' OR aa.source_name LIKE '%%ريديت%%')")
+    elif platform == "google_news":
+        clauses.append("(aa.canonical_url LIKE 'https://news.google.com/%%' OR aa.source_name LIKE '%%جوجل نيوز%%')")
+    else:
+        clauses.append(
+            "(aa.canonical_url LIKE 'https://t.me/%%' "
+            "OR aa.canonical_url LIKE 'https://www.reddit.com/%%' "
+            "OR aa.canonical_url LIKE 'https://news.google.com/%%' "
+            "OR aa.source_name LIKE '%%(تليجرام)%%' "
+            "OR aa.source_name LIKE '%%ريديت%%' "
+            "OR aa.source_name LIKE '%%جوجل نيوز%%')"
+        )
+
+    if q and q.strip():
+        like_pat = f"%{q.strip()}%"
+        clauses.append("(aa.title ILIKE %s OR aa.summary_generated ILIKE %s)")
+        params.extend([like_pat, like_pat])
+
+    where_sql = "WHERE " + " AND ".join(clauses)
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                aa.id,
+                aa.canonical_url,
+                aa.source_name,
+                aa.title,
+                aa.published_at,
+                aa.category,
+                aa.tone,
+                aa.summary_generated,
+                cia.impact_label,
+                cia.impact_level
+            FROM analyzed_articles aa
+            LEFT JOIN country_impact_assessments cia
+                ON cia.article_id = aa.id AND cia.country_code = 'EG'
+            {where_sql}
+            ORDER BY aa.published_at DESC NULLS LAST, aa.id DESC
+            LIMIT %s;
+            """,
+            params + [limit],
+        )
+        rows = []
+        for r in cur.fetchall():
+            item = dict(r)
+            url = item.get("canonical_url") or ""
+            src = item.get("source_name") or ""
+            if "t.me/" in url or "تليجرام" in src:
+                item["platform"] = "telegram"
+            elif "reddit.com" in url or "ريديت" in src:
+                item["platform"] = "reddit"
+            else:
+                item["platform"] = "google_news"
+            rows.append(item)
+    return {"total": len(rows), "posts": rows}
+
+
+@app.post("/api/admin/ingest-social")
+def admin_ingest_social(
+    limit: int = 3,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    """Ingest latest Telegram, Reddit, and Google News Egypt social posts with Gold LLM & embeddings."""
+    from src.social_collector import run_social_news_pipeline
+    res = run_social_news_pipeline(limit_per_source=limit, use_llm_analysis=use_llm)
+    return {"status": "success", "results": res}
+
+

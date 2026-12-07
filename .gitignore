@@ -12,3 +12,8 @@ plugins/
 *.csv.tmp
 *.txt
 *.jsonl
+*.session
+*.session-journal
+presentation/
+*.pptx
+*.docx

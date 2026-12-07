@@ -82,7 +82,9 @@ let dragDistance = 0;
 let prevPointer = { x: 0, y: 0 };
 let targetTilt = { x: -0.28, y: 0.0 };
 let heroVisible = true;
-let reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let reducedMotion =
+  (typeof window !== "undefined" && window.location && window.location.search.includes("still=1")) ||
+  (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 let canvasW = 800;
 let canvasH = 560;
 let currentGovData = null;
@@ -258,7 +260,12 @@ function initEgyptMap() {
         targetTilt.x = Math.max(-0.65, Math.min(0.25, targetTilt.x + dy * 0.0045));
         prevPointer.x = e.clientX;
         prevPointer.y = e.clientY;
-      } else {
+        if (reducedMotion && mapGroup) {
+          mapGroup.rotation.x = targetTilt.x;
+          mapGroup.rotation.y = targetTilt.y;
+          renderEgyptSceneOnce();
+        }
+      } else if (!reducedMotion) {
         // Subtle holographic mouse parallax
         targetTilt.y = nx * 0.14;
         targetTilt.x = -0.26 - ny * 0.1;
@@ -276,9 +283,17 @@ function initEgyptMap() {
     camera.aspect = canvasW / canvasH;
     camera.updateProjectionMatrix();
     renderer.setSize(canvasW, canvasH);
+    renderEgyptSceneOnce();
   });
 
-  animate();
+  if (mapGroup) {
+    mapGroup.rotation.x = targetTilt.x;
+    mapGroup.rotation.y = targetTilt.y;
+  }
+  renderEgyptSceneOnce();
+  if (!reducedMotion) {
+    animate();
+  }
 }
 
 function addGovernorateMarkers(govs) {
@@ -369,6 +384,7 @@ function addGovernorateMarkers(govs) {
     labelsContainer.appendChild(lbl);
     labelElements.push({ el: lbl, localPos: pos.clone() });
   });
+  renderEgyptSceneOnce();
 }
 
 function updateFloatingLabels() {
@@ -399,34 +415,46 @@ function handleMapClick(e) {
   }
 }
 
+let _rafRunning = false;
+function renderEgyptSceneOnce() {
+  if (renderer && scene && camera) {
+    if (mapGroup) mapGroup.updateMatrixWorld();
+    renderer.render(scene, camera);
+    updateFloatingLabels();
+  }
+}
+
 function animate() {
+  if (reducedMotion) {
+    _rafRunning = false;
+    return;
+  }
+  _rafRunning = true;
   requestAnimationFrame(animate);
   if (!heroVisible) return;
 
-  if (!reducedMotion) {
-    mapGroup.rotation.x += (targetTilt.x - mapGroup.rotation.x) * 0.08;
-    mapGroup.rotation.y += (targetTilt.y - mapGroup.rotation.y) * 0.08;
+  mapGroup.rotation.x += (targetTilt.x - mapGroup.rotation.x) * 0.08;
+  mapGroup.rotation.y += (targetTilt.y - mapGroup.rotation.y) * 0.08;
 
-    const tNow = performance.now() * 0.0035;
-    for (let i = 0; i < pulseRings.length; i++) {
-      const p = pulseRings[i];
-      const s = 1 + 0.45 * Math.sin(tNow + p.phase);
-      p.ring.scale.set(s, s, 1);
-      p.ring.material.opacity = 0.72 - 0.35 * Math.sin(tNow + p.phase);
-    }
+  const tNow = performance.now() * 0.0035;
+  for (let i = 0; i < pulseRings.length; i++) {
+    const p = pulseRings[i];
+    const s = 1 + 0.45 * Math.sin(tNow + p.phase);
+    p.ring.scale.set(s, s, 1);
+    p.ring.material.opacity = 0.72 - 0.35 * Math.sin(tNow + p.phase);
+  }
 
-    for (let i = 0; i < signalArcs.length; i++) {
-      const a = signalArcs[i];
-      a.t = (a.t + 0.0065) % 1;
-      a.curve.getPointAt(a.t, a.dot.position);
-    }
+  for (let i = 0; i < signalArcs.length; i++) {
+    const a = signalArcs[i];
+    a.t = (a.t + 0.0065) % 1;
+    a.curve.getPointAt(a.t, a.dot.position);
+  }
 
-    if (nileMainCurve) {
-      for (let i = 0; i < nileParticles.length; i++) {
-        const np = nileParticles[i];
-        np.t = (np.t + 0.0035) % 1;
-        nileMainCurve.getPointAt(np.t, np.mesh.position);
-      }
+  if (nileMainCurve) {
+    for (let i = 0; i < nileParticles.length; i++) {
+      const np = nileParticles[i];
+      np.t = (np.t + 0.0035) % 1;
+      nileMainCurve.getPointAt(np.t, np.mesh.position);
     }
   }
 
@@ -509,6 +537,10 @@ function renderDailyDigest(digestRow) {
 function animateNumber(id, target) {
   const el = document.getElementById(id);
   if (!el) return;
+  if (reducedMotion || typeof gsap === "undefined") {
+    el.textContent = Math.round(target).toLocaleString("ar-EG");
+    return;
+  }
   const obj = { val: 0 };
   gsap.to(obj, {
     val: target,
@@ -579,19 +611,26 @@ async function selectGovernorate(govName) {
   const gy = govObj && govObj.mapY !== undefined ? govObj.mapY : 0;
 
   // Smooth GSAP camera fly-to over the selected governorate on the 3D Egypt Map
-  gsap.to(mapGroup.position, {
-    x: -gx + (canvasW > 700 ? 45 : 0),
-    y: -gy * 0.75,
-    duration: 1.05,
-    ease: "power3.inOut",
-  });
-  gsap.to(camera.position, {
-    x: 0,
-    y: -12,
-    z: 165,
-    duration: 1.1,
-    ease: "power3.inOut",
-  });
+  if (reducedMotion || typeof gsap === "undefined") {
+    mapGroup.position.x = -gx + (canvasW > 700 ? 45 : 0);
+    mapGroup.position.y = -gy * 0.75;
+    camera.position.set(0, -12, 165);
+    renderEgyptSceneOnce();
+  } else {
+    gsap.to(mapGroup.position, {
+      x: -gx + (canvasW > 700 ? 45 : 0),
+      y: -gy * 0.75,
+      duration: 1.05,
+      ease: "power3.inOut",
+    });
+    gsap.to(camera.position, {
+      x: 0,
+      y: -12,
+      z: 165,
+      duration: 1.1,
+      ease: "power3.inOut",
+    });
+  }
 
   document.querySelectorAll(".gov-pill, .globe-gov-label").forEach((b) => {
     b.classList.toggle("active", b.dataset.gov === govName);
@@ -599,7 +638,12 @@ async function selectGovernorate(govName) {
 
   const drawer = document.getElementById("gov-drawer");
   drawer.classList.remove("hidden");
-  gsap.fromTo(drawer, { x: -24, opacity: 0 }, { x: 0, opacity: 1, duration: 0.3, ease: "power2.out" });
+  if (!reducedMotion && typeof gsap !== "undefined") {
+    gsap.fromTo(drawer, { x: -24, opacity: 0 }, { x: 0, opacity: 1, duration: 0.3, ease: "power2.out" });
+  } else {
+    drawer.style.opacity = "1";
+    drawer.style.transform = "none";
+  }
 
   document.getElementById("drawer-gov-name").textContent = govName;
   document.getElementById("drawer-body").innerHTML = `<div class="loading-msg">جاري تحميل أخبار وأحداث ${govName}...</div>`;
@@ -615,8 +659,14 @@ async function selectGovernorate(govName) {
 
 function resetMapView() {
   closeDrawer();
-  gsap.to(mapGroup.position, { x: 0, y: 0, duration: 1.0, ease: "power3.inOut" });
-  gsap.to(camera.position, { x: 0, y: -18, z: 255, duration: 1.05, ease: "power3.inOut" });
+  if (reducedMotion || typeof gsap === "undefined") {
+    mapGroup.position.set(0, 0, 0);
+    camera.position.set(0, -18, 255);
+    renderEgyptSceneOnce();
+  } else {
+    gsap.to(mapGroup.position, { x: 0, y: 0, duration: 1.0, ease: "power3.inOut" });
+    gsap.to(camera.position, { x: 0, y: -18, z: 255, duration: 1.05, ease: "power3.inOut" });
+  }
 }
 
 function renderPaginatedList(items, gridEl, moreWrapEl, renderCardFn, pageSize = 36) {
@@ -664,17 +714,23 @@ function renderDrawerTab(tab, showAll = false) {
       list
         .slice(0, limit)
         .map(
-          (a) => `
+          (a) => {
+            const isYt = (a.canonical_url && (a.canonical_url.includes("youtube.com") || a.canonical_url.includes("youtu.be"))) || (a.source_name && a.source_name.includes("يوتيوب"));
+            const ytBadge = isYt ? `<span class="badge" style="background:#dc2626;color:#fff;">▶ شورتس</span>` : "";
+            const linkText = isYt ? "▶ شاهد المقطع على يوتيوب ↗" : "اقرأ الخبر الأصلي ↗";
+            return `
         <div class="drawer-item">
           <div class="badges-row" style="margin-bottom:6px">
             <span class="badge">${a.category || ""}</span>
             <span class="badge">${a.source_name || ""}</span>
+            ${ytBadge}
             ${a.impact_label ? `<span class="badge ${a.impact_label.includes("إيجابي") ? "badge-pos" : a.impact_label.includes("سلبي") ? "badge-neg" : ""}">${a.impact_label}</span>` : ""}
           </div>
           <h4>${a.title}</h4>
           <p>${a.summary_generated || ""}</p>
-          <a href="${a.canonical_url}" target="_blank" rel="noopener">اقرأ الخبر الأصلي ↗</a>
-        </div>`
+          <a href="${a.canonical_url}" target="_blank" rel="noopener"${isYt ? ' style="color:#ef4444;font-weight:600;"' : ''}>${linkText}</a>
+        </div>`;
+          }
         )
         .join("") +
       (rem > 0
@@ -1043,11 +1099,14 @@ async function loadAllArticles(q = "", category = currentArticlesCategory) {
     data.articles,
     grid,
     moreWrap,
-    (a) => `
+    (a) => {
+      const isYt = (a.canonical_url && (a.canonical_url.includes("youtube.com") || a.canonical_url.includes("youtu.be"))) || (a.source_name && a.source_name.includes("يوتيوب"));
+      return `
       <article class="alert-card">
         <div class="badges-row">
           <span class="badge">${a.category || ""}</span>
           <span class="badge">${a.source_name || ""}</span>
+          ${isYt ? `<span class="badge" style="background:#dc2626;color:#fff;">▶ شورتس</span>` : ""}
           ${getToneBadge(a.tone)}
           ${a.impact_label ? `<span class="badge ${a.impact_label.includes("إيجابي") ? "badge-pos" : a.impact_label.includes("سلبي") ? "badge-neg" : ""}">${a.impact_label}</span>` : ""}
           ${a.impact_level ? `<span class="badge badge-amber">${a.impact_level}</span>` : ""}
@@ -1056,12 +1115,158 @@ async function loadAllArticles(q = "", category = currentArticlesCategory) {
         <p class="alert-rationale">${a.summary_generated || ""}</p>
         <div class="card-foot">
           <span>${a.source_name}</span>
-          <a href="${a.canonical_url}" target="_blank" rel="noopener">قراءة المقال ↗</a>
+          <a href="${a.canonical_url}" target="_blank" rel="noopener"${isYt ? ' style="color:#ef4444;font-weight:600;"' : ''}>${isYt ? "▶ شاهد المقطع ↗" : "قراءة المقال ↗"}</a>
         </div>
-      </article>`,
+      </article>`;
+    },
     36
   );
 }
+
+let currentShortsSource = "";
+let currentShortsType = "";
+async function loadShorts(q = "", source = currentShortsSource, videoType = currentShortsType) {
+  currentShortsSource = source;
+  currentShortsType = videoType;
+  const grid = document.getElementById("shorts-grid");
+  const totalEl = document.getElementById("shorts-total");
+  const kpiEl = document.getElementById("kpi-shorts");
+  if (!grid) return;
+
+  let url = `/api/shorts?limit=80`;
+  if (q.trim()) url += `&q=${encodeURIComponent(q.trim())}`;
+  if (source) url += `&source=${encodeURIComponent(source)}`;
+  if (videoType) url += `&video_type=${encodeURIComponent(videoType)}`;
+
+  grid.innerHTML = `<div class="loading-msg">جاري تحميل فيديوهات يوتيوب...</div>`;
+  try {
+    const res = await fetch(url);
+    const data = await res.json();
+    const list = data.shorts || [];
+    if (totalEl) totalEl.textContent = list.length.toLocaleString("ar-EG");
+    if (kpiEl && !q.trim() && !source && !videoType) kpiEl.textContent = list.length.toLocaleString("ar-EG");
+
+    if (!list.length) {
+      grid.innerHTML = `<div class="loading-msg">لا توجد فيديوهات مطابقة للبحث حاليًا.</div>`;
+      return;
+    }
+
+    grid.innerHTML = list
+      .map(
+        (s) => {
+          const isShort = s.video_type === "short" || (s.canonical_url && s.canonical_url.includes("/shorts/"));
+          const typeBadge = isShort
+            ? `<span class="badge" style="background:#dc2626;color:#fff;">▶ شورتس</span>`
+            : `<span class="badge" style="background:#9333ea;color:#fff;">📺 فيديو طويل</span>`;
+          return `
+      <article class="alert-card" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="short-preview-box" data-vid="${s.video_id}" data-vtype="${isShort ? "short" : "video"}" style="position:relative;border-radius:10px;overflow:hidden;background:#0f172a;aspect-ratio:16/9;cursor:pointer;" title="اضغط لتشغيل الفيديو">
+          <img src="${s.thumbnail_url}" alt="${(s.title || "").replace(/"/g, "&quot;")}" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block;opacity:0.9;" />
+          <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(15,23,42,0.28);">
+            <span style="background:#dc2626;color:#fff;width:46px;height:46px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:18px;box-shadow:0 6px 20px rgba(220,38,38,0.45);">▶</span>
+          </div>
+        </div>
+        <div class="badges-row">
+          ${typeBadge}
+          <span class="badge">${s.category || ""}</span>
+          <span class="badge">${s.source_name || ""}</span>
+          ${getToneBadge(s.tone)}
+          ${s.impact_label ? `<span class="badge ${s.impact_label.includes("إيجابي") ? "badge-pos" : s.impact_label.includes("سلبي") ? "badge-neg" : ""}">${s.impact_label}</span>` : ""}
+        </div>
+        <h3>${s.title}</h3>
+        <p class="alert-rationale">${s.summary_generated || ""}</p>
+        <div class="card-foot" style="margin-top:auto;">
+          <span>${s.source_name}</span>
+          <a href="${s.canonical_url}" target="_blank" rel="noopener" style="color:#ef4444;font-weight:600;">▶ فتح على يوتيوب ↗</a>
+        </div>
+      </article>`;
+        }
+      )
+      .join("");
+
+    grid.querySelectorAll(".short-preview-box").forEach((box) => {
+      box.addEventListener("click", () => {
+        const vid = box.dataset.vid;
+        if (!vid || box.dataset.loaded === "1") return;
+        box.dataset.loaded = "1";
+        if (box.dataset.vtype === "short") {
+          box.style.aspectRatio = "9/14";
+          box.style.maxHeight = "420px";
+        } else {
+          box.style.aspectRatio = "16/9";
+        }
+        box.innerHTML = `<iframe src="https://www.youtube.com/embed/${vid}?autoplay=1" title="YouTube Video" style="width:100%;height:100%;border:0;" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>`;
+      });
+    });
+  } catch (err) {
+    grid.innerHTML = `<div class="loading-msg">تعذر تحميل فيديوهات يوتيوب.</div>`;
+  }
+}
+
+function getSocialPlatformBadge(url = "", sourceName = "", platform = "") {
+  if (platform === "telegram" || url.includes("t.me/") || sourceName.includes("تليجرام")) {
+    return `<span class="badge" style="background:#0284c7;color:#fff;">✈ تليجرام</span>`;
+  }
+  if (platform === "reddit" || url.includes("reddit.com") || sourceName.includes("ريديت")) {
+    return `<span class="badge" style="background:#ea580c;color:#fff;">👽 ريديت</span>`;
+  }
+  if (platform === "google_news" || url.includes("news.google.com") || sourceName.includes("جوجل نيوز")) {
+    return `<span class="badge" style="background:#0d9488;color:#fff;">🌐 جوجل نيوز</span>`;
+  }
+  return "";
+}
+
+let currentSocialPlatform = "telegram";
+async function loadSocialNews(q = "", platform = currentSocialPlatform) {
+  currentSocialPlatform = platform;
+  const grid = document.getElementById("social-grid");
+  const totalEl = document.getElementById("social-total");
+  const kpiEl = document.getElementById("kpi-social");
+  if (!grid) return;
+
+  let url = `/api/social?limit=60`;
+  if (q.trim()) url += `&q=${encodeURIComponent(q.trim())}`;
+  if (platform) url += `&platform=${encodeURIComponent(platform)}`;
+
+  grid.innerHTML = `<div class="loading-msg">جاري تحميل منشورات السوشيال ميديا...</div>`;
+  try {
+    const res = await fetch(url);
+    const data = await res.json();
+    const list = data.posts || [];
+    if (totalEl) totalEl.textContent = list.length.toLocaleString("ar-EG");
+    if (kpiEl && !q.trim()) kpiEl.textContent = list.length.toLocaleString("ar-EG");
+
+    if (!list.length) {
+      grid.innerHTML = `<div class="loading-msg">لا توجد منشورات سوشيال مطابقة للبحث حاليًا.</div>`;
+      return;
+    }
+
+    grid.innerHTML = list
+      .map(
+        (p) => `
+      <article class="alert-card">
+        <div class="badges-row">
+          ${getSocialPlatformBadge(p.canonical_url, p.source_name, p.platform)}
+          <span class="badge">${p.category || ""}</span>
+          <span class="badge">${p.source_name || ""}</span>
+          ${getToneBadge(p.tone)}
+          ${p.impact_label ? `<span class="badge ${p.impact_label.includes("إيجابي") ? "badge-pos" : p.impact_label.includes("سلبي") ? "badge-neg" : ""}">${p.impact_label}</span>` : ""}
+        </div>
+        <h3>${p.title}</h3>
+        <p class="alert-rationale">${p.summary_generated || ""}</p>
+        <div class="card-foot">
+          <span>${p.source_name}</span>
+          <a href="${p.canonical_url}" target="_blank" rel="noopener" style="color:#38bdf8;font-weight:600;">فتح المنشور الأصلي ↗</a>
+        </div>
+      </article>`
+      )
+      .join("");
+  } catch (err) {
+    grid.innerHTML = `<div class="loading-msg">تعذر تحميل منشورات السوشيال ميديا.</div>`;
+  }
+}
+
+const loadedWorkspaceTabs = new Set(["tab-impact", "tab-shorts", "tab-social"]);
 
 function switchWorkspaceTab(targetId) {
   document.querySelectorAll(".wtab").forEach((t) => {
@@ -1072,6 +1277,15 @@ function switchWorkspaceTab(targetId) {
   document.querySelectorAll(".wpanel").forEach((p) => {
     p.classList.toggle("active", p.id === targetId);
   });
+
+  if (!loadedWorkspaceTabs.has(targetId)) {
+    loadedWorkspaceTabs.add(targetId);
+    if (targetId === "tab-issues") loadIssues();
+    else if (targetId === "tab-events") loadEvents();
+    else if (targetId === "tab-digest") loadEntities();
+    else if (targetId === "tab-clusters") loadClusters();
+    else if (targetId === "tab-all-articles") loadAllArticles();
+  }
 }
 
 // --- Wire Up Events ---
@@ -1080,22 +1294,22 @@ document.addEventListener("DOMContentLoaded", () => {
   loadOverview();
   loadGovernorates();
   loadHighImpact("all");
-  loadIssues();
-  loadEvents();
-  loadEntities();
-  loadClusters();
-  loadAllArticles();
+  loadShorts();
+  loadSocialNews();
 
   const motionBtn = document.getElementById("btn-toggle-motion");
   if (motionBtn) {
     const syncMotionLabel = () => {
-      motionBtn.textContent = reducedMotion ? "تشغيل الحركة" : "إيقاف الحركة";
+      motionBtn.textContent = reducedMotion ? "▶" : "⏸";
+      motionBtn.title = reducedMotion ? "تشغيل المؤثرات الحركية" : "إيقاف المؤثرات الحركية";
       motionBtn.setAttribute("aria-pressed", reducedMotion ? "true" : "false");
     };
     syncMotionLabel();
     motionBtn.addEventListener("click", () => {
       reducedMotion = !reducedMotion;
       syncMotionLabel();
+      if (!reducedMotion && !_rafRunning) animate();
+      else renderEgyptSceneOnce();
     });
   }
 
@@ -1119,7 +1333,12 @@ function openRagChat() {
   const panel = document.getElementById("rag-chat-panel");
   if (!panel) return;
   panel.classList.remove("hidden");
-  gsap.fromTo(panel, { y: 24, opacity: 0 }, { y: 0, opacity: 1, duration: 0.28, ease: "power2.out" });
+  if (!reducedMotion && typeof gsap !== "undefined") {
+    gsap.fromTo(panel, { y: 24, opacity: 0 }, { y: 0, opacity: 1, duration: 0.28, ease: "power2.out" });
+  } else {
+    panel.style.opacity = "1";
+    panel.style.transform = "none";
+  }
   const inp = document.getElementById("rag-input");
   if (inp) inp.focus();
 }
@@ -1144,14 +1363,24 @@ function appendRagMessage(role, htmlText, sources = []) {
         ${sources
           .slice(0, 5)
           .map(
-            (s, idx) => `
+            (s, idx) => {
+              const isYt = (s.canonical_url && (s.canonical_url.includes("youtube.com") || s.canonical_url.includes("youtu.be"))) || (s.source_name && s.source_name.includes("يوتيوب"));
+              const isShort = s.canonical_url && s.canonical_url.includes("/shorts/");
+              const ytBadge = isYt
+                ? (isShort
+                  ? `<span style="background:#dc2626;color:#fff;font-size:10px;padding:1px 6px;border-radius:4px;margin-inline-start:4px;font-weight:600;">▶ شورتس</span>`
+                  : `<span style="background:#9333ea;color:#fff;font-size:10px;padding:1px 6px;border-radius:4px;margin-inline-start:4px;font-weight:600;">📺 فيديو</span>`)
+                : "";
+              const actionText = isYt ? "▶ شاهد المقطع ↗" : "↗";
+              return `
           <a class="rag-source-item" href="${s.canonical_url}" target="_blank" rel="noopener" style="flex-direction:column;align-items:flex-start;gap:4px;">
             <div style="display:flex;justify-content:space-between;width:100%;align-items:center;">
-              <span><strong>[${s.ref_index || idx + 1}] ${s.source_name || "مصدر"}${s.governorate ? " • " + s.governorate : ""}${s.tone && s.tone !== "غير محدد" ? " • " + s.tone : ""}:</strong> ${(s.title || "").slice(0, 58)}...</span>
-              <span>↗</span>
+              <span><strong>[${s.ref_index || idx + 1}] ${s.source_name || "مصدر"}${ytBadge}${s.governorate ? " • " + s.governorate : ""}${s.tone && s.tone !== "غير محدد" ? " • " + s.tone : ""}:</strong> ${(s.title || "").slice(0, 58)}...</span>
+              <span style="${isYt ? 'color:#ef4444;font-weight:600;font-size:11.5px;' : ''}">${actionText}</span>
             </div>
             ${s.supporting_quote ? `<div style="font-size:11.5px;color:#94a3b8;border-right:2px solid #2dd4bf;padding-right:6px;">"${s.supporting_quote}"</div>` : ""}
-          </a>`
+          </a>`;
+            }
           )
           .join("")}
       </div>
@@ -1258,14 +1487,24 @@ async function handleRagQuestion(questionText) {
               ${finalResult.sources
                 .slice(0, 5)
                 .map(
-                  (s, idx) => `
+                  (s, idx) => {
+                    const isYt = (s.canonical_url && (s.canonical_url.includes("youtube.com") || s.canonical_url.includes("youtu.be"))) || (s.source_name && s.source_name.includes("يوتيوب"));
+                    const isShort = s.canonical_url && s.canonical_url.includes("/shorts/");
+                    const ytBadge = isYt
+                      ? (isShort
+                        ? `<span style="background:#dc2626;color:#fff;font-size:10px;padding:1px 6px;border-radius:4px;margin-inline-start:4px;font-weight:600;">▶ شورتس</span>`
+                        : `<span style="background:#9333ea;color:#fff;font-size:10px;padding:1px 6px;border-radius:4px;margin-inline-start:4px;font-weight:600;">📺 فيديو</span>`)
+                      : "";
+                    const actionText = isYt ? "▶ شاهد المقطع ↗" : "↗";
+                    return `
                 <a class="rag-source-item" href="${s.canonical_url}" target="_blank" rel="noopener" style="flex-direction:column;align-items:flex-start;gap:4px;">
                   <div style="display:flex;justify-content:space-between;width:100%;align-items:center;">
-                    <span><strong>[${s.ref_index || idx + 1}] ${s.source_name || "مصدر"}${s.governorate ? " • " + s.governorate : ""}${s.tone && s.tone !== "غير محدد" ? " • " + s.tone : ""}:</strong> ${(s.title || "").slice(0, 58)}...</span>
-                    <span>↗</span>
+                    <span><strong>[${s.ref_index || idx + 1}] ${s.source_name || "مصدر"}${ytBadge}${s.governorate ? " • " + s.governorate : ""}${s.tone && s.tone !== "غير محدد" ? " • " + s.tone : ""}:</strong> ${(s.title || "").slice(0, 58)}...</span>
+                    <span style="${isYt ? 'color:#ef4444;font-weight:600;font-size:11.5px;' : ''}">${actionText}</span>
                   </div>
                   ${s.supporting_quote ? `<div style="font-size:11.5px;color:#94a3b8;border-right:2px solid #2dd4bf;padding-right:6px;">"${s.supporting_quote}"</div>` : ""}
-                </a>`
+                </a>`;
+                  }
                 )
                 .join("")}
             `;
@@ -1421,6 +1660,91 @@ async function handleRagQuestion(questionText) {
       loadAllArticles(q, btn.dataset.acat);
     });
   });
+
+  let shortsSearchTimer = null;
+  const shortsSearchEl = document.getElementById("shorts-search");
+  if (shortsSearchEl) {
+    shortsSearchEl.addEventListener("input", (e) => {
+      clearTimeout(shortsSearchTimer);
+      shortsSearchTimer = setTimeout(() => loadShorts(e.target.value, currentShortsSource), 280);
+    });
+  }
+
+  document.querySelectorAll(".sbtn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".sbtn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const q = shortsSearchEl ? shortsSearchEl.value : "";
+      loadShorts(q, btn.dataset.ssrc, currentShortsType);
+    });
+  });
+
+  document.querySelectorAll(".vtbtn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".vtbtn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const q = shortsSearchEl ? shortsSearchEl.value : "";
+      loadShorts(q, currentShortsSource, btn.dataset.vtype);
+    });
+  });
+
+  const refreshShortsBtn = document.getElementById("btn-refresh-shorts");
+  if (refreshShortsBtn) {
+    refreshShortsBtn.addEventListener("click", async () => {
+      const origText = refreshShortsBtn.textContent;
+      refreshShortsBtn.disabled = true;
+      refreshShortsBtn.textContent = "⏳ جاري السحب والتفريغ...";
+      try {
+        await fetch("/api/admin/ingest-shorts?limit=3", { method: "POST" });
+        const q = shortsSearchEl ? shortsSearchEl.value : "";
+        await loadShorts(q, currentShortsSource);
+        loadOverview();
+      } catch (err) {
+        console.error("Failed refreshing shorts:", err);
+      } finally {
+        refreshShortsBtn.disabled = false;
+        refreshShortsBtn.textContent = origText;
+      }
+    });
+  }
+
+  let socialSearchTimer = null;
+  const socialSearchEl = document.getElementById("social-search");
+  if (socialSearchEl) {
+    socialSearchEl.addEventListener("input", (e) => {
+      clearTimeout(socialSearchTimer);
+      socialSearchTimer = setTimeout(() => loadSocialNews(e.target.value, currentSocialPlatform), 280);
+    });
+  }
+
+  document.querySelectorAll(".socbtn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".socbtn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const q = socialSearchEl ? socialSearchEl.value : "";
+      loadSocialNews(q, btn.dataset.splat);
+    });
+  });
+
+  const refreshSocialBtn = document.getElementById("btn-refresh-social");
+  if (refreshSocialBtn) {
+    refreshSocialBtn.addEventListener("click", async () => {
+      const origText = refreshSocialBtn.textContent;
+      refreshSocialBtn.disabled = true;
+      refreshSocialBtn.textContent = "⏳ جاري السحب والتحليل...";
+      try {
+        await fetch("/api/admin/ingest-social?limit=3", { method: "POST" });
+        const q = socialSearchEl ? socialSearchEl.value : "";
+        await loadSocialNews(q, currentSocialPlatform);
+        loadOverview();
+      } catch (err) {
+        console.error("Failed refreshing social news:", err);
+      } finally {
+        refreshSocialBtn.disabled = false;
+        refreshSocialBtn.textContent = origText;
+      }
+    });
+  }
 
   document.querySelectorAll(".wtab").forEach((tab) => {
     tab.addEventListener("click", () => switchWorkspaceTab(tab.dataset.target));

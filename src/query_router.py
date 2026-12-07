@@ -78,11 +78,12 @@ class RoutedQuery:
 
 def _detect_city_from_text(norm_q: str) -> tuple[str | None, str | None]:
     """Detect city and its canonical governorate from text using _EGYPT_CITIES_TO_GOV."""
+    clean_q = re.sub(r"[؟?!.،,:;\"'()\[\]\-]+", " ", norm_q)
     for city_name, gov_name in _EGYPT_CITIES_TO_GOV.items():
         norm_city = _normalize_arabic_for_match(city_name)
-        # Match as discrete word/phrase
-        pattern = rf"(?:^|\s){re.escape(norm_city)}(?:$|\s)"
-        if re.search(pattern, norm_q):
+        # Match as discrete word/phrase (with optional Arabic preposition prefix ب/و/ل)
+        pattern = rf"(?:^|\s)[بول]?{re.escape(norm_city)}(?:$|\s)"
+        if re.search(pattern, clean_q):
             return city_name, gov_name
     return None, None
 

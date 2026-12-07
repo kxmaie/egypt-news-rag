@@ -73,7 +73,31 @@ if __name__ == "__main__":
         default=0,
         help="الحد الأقصى لعدد الأخبار لكل مصدر (0 = غير محدود / كل أخبار اليوم)",
     )
+    parser.add_argument(
+        "--include-shorts",
+        action="store_true",
+        help="سحب وتفريغ أحدث مقاطع YouTube Shorts الإخبارية بعد الانتهاء من الأخبار المكتوبة",
+    )
+    parser.add_argument(
+        "--shorts-limit",
+        type=int,
+        default=5,
+        help="عدد مقاطع الشورتس لكل قناة عند تفعيل --include-shorts",
+    )
+    parser.add_argument(
+        "--include-social",
+        action="store_true",
+        help="سحب وتحليل أحدث أخبار السوشيال ميديا (تليجرام، ريديت، وجوجل نيوز)",
+    )
     args = parser.parse_args()
 
     report = run_pipeline(custom_urls=args.urls, max_articles_per_source=args.max_articles)
+    if args.include_shorts:
+        from src.youtube_collector import run_youtube_shorts_pipeline
+
+        report["youtube_shorts"] = run_youtube_shorts_pipeline(limit_per_channel=args.shorts_limit)
+    if args.include_social:
+        from src.social_collector import run_social_news_pipeline
+
+        report["social_news"] = run_social_news_pipeline(limit_per_source=3)
     print(json.dumps(report, ensure_ascii=False, indent=2))
