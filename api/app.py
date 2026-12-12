@@ -386,6 +386,7 @@ def get_story_clusters(limit: int = Query(default=200, ge=1, le=2000)) -> dict[s
                     sca.published_at,
                     sca.egypt_label,
                     aa.summary_generated,
+                    ae.id AS event_id,
                     ae.event_date,
                     ae.event_status
                 FROM story_cluster_articles sca
@@ -571,6 +572,10 @@ def get_all_events(
                 aa.source_name,
                 aa.canonical_url,
                 aa.published_at,
+                COALESCE((SELECT MAX(sc.unique_media_count)
+                          FROM story_cluster_articles sca
+                          JOIN story_clusters sc ON sc.cluster_id = sca.cluster_id
+                          WHERE sca.article_id = aa.id), 1) AS source_coverage,
                 (
                     SELECT string_agg(DISTINCT COALESCE(el.governorate, el.city), '، ')
                     FROM event_locations el
@@ -586,6 +591,115 @@ def get_all_events(
         )
         rows = [dict(r) for r in cur.fetchall()]
     return {"count": len(rows), "events": rows}
+
+
+@app.get("/api/events/{event_id}")
+def get_event_timeline(event_id: int) -> dict[str, Any]:
+    """Return one event and its linked publication timeline, when a story cluster exists."""
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT ae.id, ae.article_id, ae.event_title, ae.event_description,
+                   ae.event_type, ae.action, ae.event_status, ae.event_date,
+                   ae.expected_outcome, aa.title AS article_title,
+                   aa.source_name, aa.canonical_url, aa.published_at,
+                   COALESCE((SELECT string_agg(DISTINCT COALESCE(el.governorate, el.city), '، ')
+                             FROM event_locations el WHERE el.event_id = ae.id), '') AS locations_label
+            FROM article_events ae
+            JOIN analyzed_articles aa ON aa.id = ae.article_id
+            WHERE ae.id = %s;
+            """,
+            (event_id,),
+        )
+        event = cur.fetchone()
+        if not event:
+            return {"event": None, "timeline": []}
+        event = dict(event)
+        cur.execute(
+            """
+            SELECT cluster_id FROM story_cluster_articles
+            WHERE article_id = %s ORDER BY cluster_id LIMIT 1;
+            """,
+            (event["article_id"],),
+        )
+        cluster = cur.fetchone()
+        if cluster:
+            cur.execute(
+                """
+                SELECT sca.article_id, sca.source_name, sca.title, sca.canonical_url,
+                       sca.published_at, sca.tone, aa.summary_generated,
+                       ae.event_date, ae.event_title
+                FROM story_cluster_articles sca
+                LEFT JOIN analyzed_articles aa ON aa.id = sca.article_id
+                LEFT JOIN article_events ae ON ae.article_id = sca.article_id
+                WHERE sca.cluster_id = %s
+                ORDER BY sca.published_at ASC NULLS LAST;
+                """,
+                (cluster["cluster_id"],),
+            )
+            timeline = [dict(row) for row in cur.fetchall()]
+        else:
+            timeline = [{
+                "article_id": event["article_id"],
+                "source_name": event["source_name"],
+                "title": event["article_title"],
+                "canonical_url": event["canonical_url"],
+                "published_at": event["published_at"],
+                "event_date": event["event_date"],
+                "event_title": event["event_title"],
+            }]
+    return {"event": event, "timeline": timeline}
+
+
+@app.get("/api/personalized-feed")
+def get_personalized_feed(
+    governorate: str | None = Query(default=None, max_length=80),
+    category: str | None = Query(default=None, max_length=80),
+    days: int = Query(default=1, ge=1, le=30),
+    limit: int = Query(default=40, ge=1, le=100),
+) -> dict[str, Any]:
+    """A lightweight personalized feed; preferences are owned by the browser, not stored server-side."""
+    clauses = ["aa.published_at >= NOW() - (%s * INTERVAL '1 day')"]
+    params: list[Any] = [days]
+    if category:
+        clauses.append("aa.category = %s")
+        params.append(category)
+    if governorate:
+        clauses.append("""(
+            EXISTS (SELECT 1 FROM article_events ev JOIN event_locations el ON el.event_id = ev.id
+                    WHERE ev.article_id = aa.id AND (el.governorate = %s OR el.city = %s))
+            OR EXISTS (SELECT 1 FROM article_issues ai WHERE ai.article_id = aa.id AND ai.governorate_name = %s)
+            OR EXISTS (SELECT 1 FROM article_entities ent WHERE ent.article_id = aa.id AND ent.entity_name = %s)
+        )""")
+        params.extend([governorate] * 4)
+    params.append(limit)
+    where_sql = " AND ".join(clauses)
+    with _get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT aa.id, aa.title, aa.source_name, aa.category, aa.summary_generated,
+                   aa.canonical_url, aa.published_at,
+                   COALESCE((SELECT MAX(sc.unique_media_count)
+                             FROM story_cluster_articles sca
+                             JOIN story_clusters sc ON sc.cluster_id = sca.cluster_id
+                             WHERE sca.article_id = aa.id), 1) AS source_coverage,
+                   (ae.event_date IS NOT NULL) AS has_explicit_event_date,
+                   ae.event_date,
+                   CASE WHEN COALESCE((SELECT MAX(sc.unique_media_count)
+                                      FROM story_cluster_articles sca
+                                      JOIN story_clusters sc ON sc.cluster_id = sca.cluster_id
+                                      WHERE sca.article_id = aa.id), 1) > 1
+                        THEN 'تغطية متعددة المصادر' ELSE 'مصدر واحد في الأرشيف' END AS coverage_label
+            FROM analyzed_articles aa
+            LEFT JOIN article_events ae ON ae.article_id = aa.id
+            WHERE {where_sql}
+            ORDER BY aa.published_at DESC NULLS LAST, aa.id DESC
+            LIMIT %s;
+            """,
+            params,
+        )
+        rows = [dict(row) for row in cur.fetchall()]
+    return {"count": len(rows), "articles": rows, "filters": {"governorate": governorate, "category": category, "days": days}}
 
 
 @app.get("/api/entities/top")
@@ -724,6 +838,7 @@ class RagAskRequest(BaseModel):
     days: int | None = None
     top_k: int = 5
     history: list[dict[str, str]] | None = None
+    discovery_approved: bool = False
 
 
 @app.post("/api/rag/ask")
@@ -735,6 +850,7 @@ def rag_ask(req: RagAskRequest) -> dict[str, Any]:
         days=req.days if (req.days and req.days > 0) else None,
         top_k=max(1, min(10, req.top_k)),
         history=req.history or None,
+        discovery_approved=req.discovery_approved,
     )
 
 
@@ -749,6 +865,7 @@ def rag_ask_stream(req: RagAskRequest) -> StreamingResponse:
             days=req.days if (req.days and req.days > 0) else None,
             top_k=max(1, min(10, req.top_k)),
             history=req.history or None,
+            discovery_approved=req.discovery_approved,
         ),
         media_type="text/event-stream",
         headers={
@@ -857,32 +974,14 @@ def admin_ingest_shorts(
     return {"status": "success", "results": res}
 
 
-@app.get("/api/social")
-def get_social_news(
-    platform: str | None = Query(default=None),
+@app.get("/api/telegram")
+def get_telegram_news(
     q: str | None = Query(default=None),
     limit: int = Query(default=60, ge=1, le=500),
 ) -> dict[str, Any]:
-    """Return ingested Social Media news (Telegram, Reddit, Google News / Social RSS)."""
-    clauses: list[str] = []
+    """Return ingested posts from the configured Telegram channels."""
+    clauses = ["(aa.canonical_url LIKE 'https://t.me/%%' OR aa.source_name LIKE '%%(تليجرام)%%')"]
     params: list[Any] = []
-
-    if platform == "telegram":
-        clauses.append("(aa.canonical_url LIKE 'https://t.me/%%' OR aa.source_name LIKE '%%(تليجرام)%%')")
-    elif platform == "reddit":
-        clauses.append("(aa.canonical_url LIKE 'https://www.reddit.com/%%' OR aa.source_name LIKE '%%ريديت%%')")
-    elif platform == "google_news":
-        clauses.append("(aa.canonical_url LIKE 'https://news.google.com/%%' OR aa.source_name LIKE '%%جوجل نيوز%%')")
-    else:
-        clauses.append(
-            "(aa.canonical_url LIKE 'https://t.me/%%' "
-            "OR aa.canonical_url LIKE 'https://www.reddit.com/%%' "
-            "OR aa.canonical_url LIKE 'https://news.google.com/%%' "
-            "OR aa.source_name LIKE '%%(تليجرام)%%' "
-            "OR aa.source_name LIKE '%%ريديت%%' "
-            "OR aa.source_name LIKE '%%جوجل نيوز%%')"
-        )
-
     if q and q.strip():
         like_pat = f"%{q.strip()}%"
         clauses.append("(aa.title ILIKE %s OR aa.summary_generated ILIKE %s)")
@@ -912,29 +1011,18 @@ def get_social_news(
             """,
             params + [limit],
         )
-        rows = []
-        for r in cur.fetchall():
-            item = dict(r)
-            url = item.get("canonical_url") or ""
-            src = item.get("source_name") or ""
-            if "t.me/" in url or "تليجرام" in src:
-                item["platform"] = "telegram"
-            elif "reddit.com" in url or "ريديت" in src:
-                item["platform"] = "reddit"
-            else:
-                item["platform"] = "google_news"
-            rows.append(item)
+        rows = [dict(r, platform="telegram") for r in cur.fetchall()]
     return {"total": len(rows), "posts": rows}
 
 
-@app.post("/api/admin/ingest-social")
-def admin_ingest_social(
+@app.post("/api/admin/ingest-telegram")
+def admin_ingest_telegram(
     limit: int = 3,
     use_llm: bool = True,
 ) -> dict[str, Any]:
-    """Ingest latest Telegram, Reddit, and Google News Egypt social posts with Gold LLM & embeddings."""
-    from src.social_collector import run_social_news_pipeline
-    res = run_social_news_pipeline(limit_per_source=limit, use_llm_analysis=use_llm)
+    """Ingest latest configured Telegram posts with Gold LLM and embeddings."""
+    from src.telegram_collector import run_telegram_news_pipeline
+    res = run_telegram_news_pipeline(limit_per_source=limit, use_llm_analysis=use_llm)
     return {"status": "success", "results": res}
 
 

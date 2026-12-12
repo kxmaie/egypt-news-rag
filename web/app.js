@@ -1,5 +1,7 @@
 /* Egypt News Intelligence — Interactive 3D Holographic Map of Egypt + GSAP Animations */
 
+const ragConversationHistory = [];
+
 // Map coordinate projection: lon (24.8..36.8) -> X (-95..95), lat (22.0..31.7) -> Y (-85..85)
 function lonLatToMapXY(lon, lat) {
   const x = (lon - 30.8) * 15.5;
@@ -594,6 +596,13 @@ async function loadGovernorates() {
         `<option value="">📍 كل محافظات مصر</option>` +
         governoratesList.map((g) => `<option value="${g.name}">📍 ${g.name}</option>`).join("");
     }
+    const personalGovSel = document.getElementById("personal-gov-filter");
+    if (personalGovSel) {
+      const savedGov = loadPersonalPreferences().governorate || "";
+      personalGovSel.innerHTML = `<option value="">كل المحافظات</option>` +
+        governoratesList.map((g) => `<option value="${g.name}">${g.name}</option>`).join("");
+      personalGovSel.value = savedGov;
+    }
   } catch (err) {
     renderStateBox(
       document.getElementById("gov-pills"),
@@ -904,16 +913,99 @@ async function loadEvents(status = "") {
           <span class="badge">${ev.event_type}</span>
           <span class="badge">${ev.action}</span>
           ${ev.locations_label ? `<span class="badge">📍 ${ev.locations_label}</span>` : ""}
+          <span class="evidence-signal ${Number(ev.source_coverage || 1) < 2 ? "single" : ""}">${Number(ev.source_coverage || 1) > 1 ? `تغطية من ${ev.source_coverage} مصادر` : "مصدر واحد في الأرشيف"}</span>
         </div>
         <h3>${ev.event_title}</h3>
         <p class="alert-rationale">${ev.event_description}</p>
         ${ev.expected_outcome ? `<div class="alert-evidence">النتيجة المتوقعة: ${ev.expected_outcome}</div>` : ""}
         <div class="card-foot">
-          <span>${ev.source_name} ${ev.event_date ? "• " + ev.event_date : ""}</span>
+          <span>${ev.source_name} ${ev.event_date ? "• تاريخ الحدث: " + String(ev.event_date).slice(0, 10) : ""} ${ev.published_at ? "• النشر: " + String(ev.published_at).slice(0, 10) : ""}</span>
+          <button class="btn-outline event-timeline-open" type="button" data-event-id="${ev.id}">خط زمني وتغطيات</button>
           <a href="${ev.canonical_url}" target="_blank" rel="noopener">المصدر ↗</a>
         </div>
       </article>`
   );
+}
+
+function loadPersonalPreferences() {
+  try { return JSON.parse(localStorage.getItem("egypt-news-personal-feed") || "{}"); }
+  catch (_) { return {}; }
+}
+
+function escapeNewsHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[ch]);
+}
+
+function safeNewsUrl(value) {
+  try {
+    const url = new URL(String(value || ""), window.location.origin);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : "#";
+  } catch (_) { return "#"; }
+}
+
+let personalFeedFirstLoad = true;
+async function loadPersonalFeed(silent = false) {
+  const grid = document.getElementById("personal-feed-grid");
+  const status = document.getElementById("personal-feed-status");
+  if (!grid) return;
+  const prefs = loadPersonalPreferences();
+  const governorate = document.getElementById("personal-gov-filter")?.value ?? prefs.governorate ?? "";
+  const category = document.getElementById("personal-category-filter")?.value ?? prefs.category ?? "";
+  const days = document.getElementById("personal-days-filter")?.value ?? prefs.days ?? "1";
+  const params = new URLSearchParams({ days, limit: "40" });
+  if (governorate) params.set("governorate", governorate);
+  if (category) params.set("category", category);
+  if (!silent) grid.innerHTML = '<div class="loading-msg">جاري تجهيز نشرتك...</div>';
+  try {
+    const res = await fetch('/api/personalized-feed?' + params.toString());
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const articles = data.articles || [];
+    const knownKey = 'egypt-news-personal-seen';
+    let known = [];
+    try { known = JSON.parse(localStorage.getItem(knownKey) || '[]'); } catch (_) { known = []; }
+    const knownSet = new Set(known.map(String));
+    const fresh = articles.filter((a) => !knownSet.has(String(a.id)));
+    const notifEnabled = localStorage.getItem('egypt-news-browser-notifications') === 'true';
+    if (!personalFeedFirstLoad && notifEnabled && 'Notification' in window && Notification.permission === 'granted') {
+      fresh.slice(0, 3).forEach((article) => {
+        const n = new Notification('خبر جديد يطابق اهتماماتك', { body: article.title, tag: 'egypt-news-' + article.id });
+        n.onclick = () => { window.open(article.canonical_url, '_blank', 'noopener'); n.close(); };
+      });
+    }
+    personalFeedFirstLoad = false;
+    localStorage.setItem(knownKey, JSON.stringify(articles.map((a) => a.id).slice(0, 100)));
+    if (status) status.textContent = articles.length + ' خبر ضمن تفضيلاتك' + (fresh.length && !notifEnabled ? ' • ' + fresh.length + ' جديد منذ آخر زيارة' : '') + '. تغطية المصادر تعكس الأرشيف ولا تثبت صحة الخبر.';
+    if (!articles.length) { grid.innerHTML = '<div class="loading-msg">لا توجد أخبار مطابقة للفترة والاهتمامات المختارة.</div>'; return; }
+    grid.innerHTML = articles.map((a) => {
+      const coverage = Number(a.source_coverage || 1);
+      return '<article class="alert-card personal-feed-card"><div class="badges-row"><span class="badge">' + escapeNewsHtml(a.category) + '</span><span class="badge">' + escapeNewsHtml(a.source_name) + '</span><span class="evidence-signal ' + (coverage < 2 ? 'single' : '') + '">' + escapeNewsHtml(a.coverage_label) + '</span>' + (a.has_explicit_event_date ? '<span class="badge">تاريخ الحدث: ' + escapeNewsHtml(String(a.event_date).slice(0, 10)) + '</span>' : '') + '</div><h3>' + escapeNewsHtml(a.title) + '</h3><p class="alert-rationale">' + escapeNewsHtml(a.summary_generated) + '</p><div class="card-foot"><span>تاريخ النشر: ' + escapeNewsHtml(a.published_at ? String(a.published_at).slice(0, 10) : 'غير متاح') + '</span><a href="' + escapeNewsHtml(safeNewsUrl(a.canonical_url)) + '" target="_blank" rel="noopener">المصدر ↗</a></div></article>';
+    }).join('');
+  } catch (err) {
+    if (!silent) grid.innerHTML = '<div class="loading-msg">تعذر تحميل النشرة المخصصة. حاول مرة أخرى.</div>';
+    console.error('Personalized feed failed:', err);
+  }
+}
+
+async function openEventTimeline(eventId) {
+  const modal = document.getElementById('event-timeline-modal');
+  const content = document.getElementById('event-timeline-content');
+  if (!modal || !content) return;
+  modal.classList.remove('hidden');
+  content.innerHTML = '<div class="loading-msg">جاري تحميل خط زمني للتغطيات...</div>';
+  try {
+    const res = await fetch('/api/events/' + encodeURIComponent(eventId));
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (!data.event) throw new Error('الحدث غير موجود');
+    const e = data.event;
+    const timeline = (data.timeline || []).map((t) => '<article class="timeline-entry"><strong>' + escapeNewsHtml(t.source_name || 'مصدر') + '</strong><div class="timeline-dates">' + (t.published_at ? '<span>تاريخ النشر: ' + escapeNewsHtml(String(t.published_at).slice(0, 16).replace('T', ' ')) + '</span>' : '') + (t.event_date ? '<span>تاريخ الحدث المذكور: ' + escapeNewsHtml(String(t.event_date).slice(0, 10)) + '</span>' : '') + '</div><p>' + escapeNewsHtml(t.title) + '</p>' + (t.summary_generated ? '<p>' + escapeNewsHtml(t.summary_generated) + '</p>' : '') + '<a href="' + escapeNewsHtml(safeNewsUrl(t.canonical_url)) + '" target="_blank" rel="noopener">افتح المصدر الأصلي ↗</a></article>').join('');
+    content.innerHTML = '<span class="badge">' + escapeNewsHtml(e.event_type || 'حدث') + '</span> <span class="badge badge-amber">' + escapeNewsHtml(e.event_status || '') + '</span><h2 id="event-timeline-title">' + escapeNewsHtml(e.event_title) + '</h2><p class="alert-rationale">' + escapeNewsHtml(e.event_description) + '</p><div class="timeline-dates"><span>📍 ' + escapeNewsHtml(e.locations_label || 'الموقع غير محدد') + '</span>' + (e.event_date ? '<span>تاريخ وقوع الحدث: ' + escapeNewsHtml(String(e.event_date).slice(0, 10)) + '</span>' : '<span>تاريخ وقوع الحدث غير محدد في البيانات</span>') + '</div><h3 style="margin-top:22px;">تسلسل التغطيات الصحفية</h3><div class="timeline-list">' + timeline + '</div><p class="panel-sub">قد لا تذكر بعض التغطيات تاريخ وقوع الحدث صراحة.</p>';
+  } catch (err) {
+    content.innerHTML = '<div class="loading-msg">تعذر تحميل تفاصيل الحدث. ' + err.message + '</div>';
+  }
 }
 
 async function loadEntities(etype = "") {
@@ -1015,6 +1107,7 @@ async function loadClusters() {
               </div>
               <div style="font-weight:700;font-size:13.5px;color:#f1f5f9;margin-bottom:4px;">${s.title}</div>
               ${s.summary_generated ? `<div style="font-size:12.5px;color:#cbd5e1;line-height:1.55;margin-bottom:6px;">${s.summary_generated.slice(0, 190)}${s.summary_generated.length > 190 ? "..." : ""}</div>` : ""}
+              ${s.event_id ? `<button class="btn-outline event-timeline-open" type="button" data-event-id="${s.event_id}">عرض تسلسل الحدث</button>` : ""}
               <a href="${s.canonical_url}" target="_blank" rel="noopener" style="font-size:12px;color:#2dd4bf;text-decoration:none;font-weight:600;">فتح تغطية ${s.source_name} ↗</a>
             </div>`
             )
@@ -1203,32 +1296,23 @@ async function loadShorts(q = "", source = currentShortsSource, videoType = curr
   }
 }
 
-function getSocialPlatformBadge(url = "", sourceName = "", platform = "") {
-  if (platform === "telegram" || url.includes("t.me/") || sourceName.includes("تليجرام")) {
+function getTelegramBadge(url = "", sourceName = "") {
+  if (url.includes("t.me/") || sourceName.includes("تليجرام")) {
     return `<span class="badge" style="background:#0284c7;color:#fff;">✈ تليجرام</span>`;
-  }
-  if (platform === "reddit" || url.includes("reddit.com") || sourceName.includes("ريديت")) {
-    return `<span class="badge" style="background:#ea580c;color:#fff;">👽 ريديت</span>`;
-  }
-  if (platform === "google_news" || url.includes("news.google.com") || sourceName.includes("جوجل نيوز")) {
-    return `<span class="badge" style="background:#0d9488;color:#fff;">🌐 جوجل نيوز</span>`;
   }
   return "";
 }
 
-let currentSocialPlatform = "telegram";
-async function loadSocialNews(q = "", platform = currentSocialPlatform) {
-  currentSocialPlatform = platform;
-  const grid = document.getElementById("social-grid");
-  const totalEl = document.getElementById("social-total");
-  const kpiEl = document.getElementById("kpi-social");
+async function loadTelegramNews(q = "") {
+  const grid = document.getElementById("telegram-grid");
+  const totalEl = document.getElementById("telegram-total");
+  const kpiEl = document.getElementById("kpi-telegram");
   if (!grid) return;
 
-  let url = `/api/social?limit=60`;
+  let url = `/api/telegram?limit=60`;
   if (q.trim()) url += `&q=${encodeURIComponent(q.trim())}`;
-  if (platform) url += `&platform=${encodeURIComponent(platform)}`;
 
-  grid.innerHTML = `<div class="loading-msg">جاري تحميل منشورات السوشيال ميديا...</div>`;
+  grid.innerHTML = `<div class="loading-msg">جاري تحميل منشورات تليجرام...</div>`;
   try {
     const res = await fetch(url);
     const data = await res.json();
@@ -1237,7 +1321,7 @@ async function loadSocialNews(q = "", platform = currentSocialPlatform) {
     if (kpiEl && !q.trim()) kpiEl.textContent = list.length.toLocaleString("ar-EG");
 
     if (!list.length) {
-      grid.innerHTML = `<div class="loading-msg">لا توجد منشورات سوشيال مطابقة للبحث حاليًا.</div>`;
+      grid.innerHTML = `<div class="loading-msg">لا توجد منشورات تليجرام مطابقة للبحث حاليًا.</div>`;
       return;
     }
 
@@ -1246,7 +1330,7 @@ async function loadSocialNews(q = "", platform = currentSocialPlatform) {
         (p) => `
       <article class="alert-card">
         <div class="badges-row">
-          ${getSocialPlatformBadge(p.canonical_url, p.source_name, p.platform)}
+          ${getTelegramBadge(p.canonical_url, p.source_name)}
           <span class="badge">${p.category || ""}</span>
           <span class="badge">${p.source_name || ""}</span>
           ${getToneBadge(p.tone)}
@@ -1262,11 +1346,11 @@ async function loadSocialNews(q = "", platform = currentSocialPlatform) {
       )
       .join("");
   } catch (err) {
-    grid.innerHTML = `<div class="loading-msg">تعذر تحميل منشورات السوشيال ميديا.</div>`;
+    grid.innerHTML = `<div class="loading-msg">تعذر تحميل منشورات تليجرام.</div>`;
   }
 }
 
-const loadedWorkspaceTabs = new Set(["tab-impact", "tab-shorts", "tab-social"]);
+const loadedWorkspaceTabs = new Set(["tab-impact", "tab-shorts", "tab-telegram"]);
 
 function switchWorkspaceTab(targetId) {
   document.querySelectorAll(".wtab").forEach((t) => {
@@ -1282,7 +1366,7 @@ function switchWorkspaceTab(targetId) {
     loadedWorkspaceTabs.add(targetId);
     if (targetId === "tab-issues") loadIssues();
     else if (targetId === "tab-events") loadEvents();
-    else if (targetId === "tab-digest") loadEntities();
+    else if (targetId === "tab-digest") { loadEntities(); loadPersonalFeed(); }
     else if (targetId === "tab-clusters") loadClusters();
     else if (targetId === "tab-all-articles") loadAllArticles();
   }
@@ -1290,12 +1374,69 @@ function switchWorkspaceTab(targetId) {
 
 // --- Wire Up Events ---
 document.addEventListener("DOMContentLoaded", () => {
+  const themeBtn = document.getElementById("btn-toggle-theme");
+  const syncThemeButton = () => {
+    const isLight = document.documentElement.dataset.theme === "light";
+    if (!themeBtn) return;
+    themeBtn.textContent = isLight ? "🌙" : "☀️";
+    themeBtn.title = isLight ? "تفعيل الوضع الداكن" : "تفعيل الوضع الفاتح";
+    themeBtn.setAttribute("aria-label", themeBtn.title);
+    themeBtn.setAttribute("aria-pressed", isLight ? "true" : "false");
+  };
+  syncThemeButton();
+  themeBtn?.addEventListener("click", () => {
+    const nextTheme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = nextTheme;
+    try { localStorage.setItem("egypt-news-theme", nextTheme); } catch (_) { /* Theme still works for this page view. */ }
+    syncThemeButton();
+  });
+
   initEgyptMap();
   loadOverview();
   loadGovernorates();
   loadHighImpact("all");
   loadShorts();
-  loadSocialNews();
+  loadTelegramNews();
+
+  const personalPrefs = loadPersonalPreferences();
+  const personalCategory = document.getElementById("personal-category-filter");
+  const personalDays = document.getElementById("personal-days-filter");
+  if (personalCategory) personalCategory.value = personalPrefs.category || "";
+  if (personalDays) personalDays.value = personalPrefs.days || "1";
+  document.getElementById("personal-feed-save")?.addEventListener("click", () => {
+    const nextPrefs = {
+      governorate: document.getElementById("personal-gov-filter")?.value || "",
+      category: personalCategory?.value || "",
+      days: personalDays?.value || "1",
+    };
+    localStorage.setItem("egypt-news-personal-feed", JSON.stringify(nextPrefs));
+    loadPersonalFeed();
+  });
+  document.getElementById("personal-notifications-toggle")?.addEventListener("click", async (event) => {
+    if (!("Notification" in window)) { alert("متصفحك لا يدعم تنبيهات المتصفح."); return; }
+    const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+    if (permission === "granted") {
+      localStorage.setItem("egypt-news-browser-notifications", "true");
+      event.currentTarget.textContent = "التنبيهات مفعلة ✓";
+      loadPersonalFeed();
+    } else {
+      localStorage.setItem("egypt-news-browser-notifications", "false");
+      event.currentTarget.textContent = "لم يتم السماح بالتنبيهات";
+    }
+  });
+  if (localStorage.getItem("egypt-news-browser-notifications") === "true" && "Notification" in window && Notification.permission === "granted") {
+    const notifyBtn = document.getElementById("personal-notifications-toggle");
+    if (notifyBtn) notifyBtn.textContent = "التنبيهات مفعلة ✓";
+    window.setInterval(() => loadPersonalFeed(true), 5 * 60 * 1000);
+  }
+  document.getElementById("event-timeline-close")?.addEventListener("click", () => document.getElementById("event-timeline-modal")?.classList.add("hidden"));
+  document.getElementById("event-timeline-modal")?.addEventListener("click", (event) => {
+    if (event.target.id === "event-timeline-modal") event.currentTarget.classList.add("hidden");
+  });
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest(".event-timeline-open");
+    if (button) openEventTimeline(button.dataset.eventId);
+  });
 
   const motionBtn = document.getElementById("btn-toggle-motion");
   if (motionBtn) {
@@ -1357,9 +1498,10 @@ function appendRagMessage(role, htmlText, sources = []) {
 
   let sourcesHtml = "";
   if (sources && sources.length) {
+    const relatedOnly = sources.some((source) => source.related_only);
     sourcesHtml = `
       <div class="rag-sources">
-        <span class="rag-sources-title">المصادر والأدلة المقتبسة (${sources.length}):</span>
+        <span class="rag-sources-title">${relatedOnly ? "نتائج قريبة غير مؤكدة" : `المصادر والأدلة المقتبسة (${sources.length}):`}</span>
         ${sources
           .slice(0, 5)
           .map(
@@ -1393,9 +1535,44 @@ function appendRagMessage(role, htmlText, sources = []) {
   return msg;
 }
 
-async function handleRagQuestion(questionText) {
+function appendDiscoveryApprovalActions(hostMessage, question, history) {
+  if (!hostMessage || hostMessage.querySelector(".rag-discovery-actions")) return;
+  const actions = document.createElement("div");
+  actions.className = "rag-discovery-actions";
+  const approve = document.createElement("button");
+  approve.type = "button";
+  approve.className = "fbtn rag-discovery-continue";
+  approve.textContent = "أكمل البحث في مصادر أخرى";
+  const decline = document.createElement("button");
+  decline.type = "button";
+  decline.className = "fbtn rag-discovery-cancel";
+  decline.textContent = "إلغاء";
+  approve.addEventListener("click", () => {
+    actions.remove();
+    const bubble = hostMessage.querySelector(".rag-bubble");
+    if (bubble) bubble.textContent = "وافقت على البحث الأوسع. سأبحث في مواقع الأخبار والقنوات العامة ويوتيوب وأراجع الأدلة قبل الإجابة...";
+    handleRagQuestion(question, { discoveryApproved: true, continuation: true, history });
+  }, { once: true });
+  decline.addEventListener("click", () => {
+    actions.replaceChildren();
+    actions.textContent = "تم إلغاء البحث الإضافي.";
+    actions.classList.add("rag-discovery-cancelled");
+  }, { once: true });
+  actions.append(approve, decline);
+  hostMessage.appendChild(actions);
+}
+
+async function handleRagQuestion(questionText, options = {}) {
   const q = questionText.trim();
   if (!q) return;
+  const historyForRequest = options.history || ragConversationHistory.slice(-6);
+  const discoveryApproved = Boolean(options.discoveryApproved);
+  const isContinuation = Boolean(options.continuation);
+  const rememberTurn = (answer) => {
+    ragConversationHistory.push({ role: "user", content: q });
+    ragConversationHistory.push({ role: "assistant", content: String(answer || "").replace(/<[^>]*>/g, " ").slice(0, 1800) });
+    if (ragConversationHistory.length > 12) ragConversationHistory.splice(0, ragConversationHistory.length - 12);
+  };
 
   const govFilter = (document.getElementById("rag-gov-filter") || {}).value || "";
   const catFilter = (document.getElementById("rag-cat-filter") || {}).value || "";
@@ -1410,7 +1587,7 @@ async function handleRagQuestion(questionText) {
     ? `<div style="font-size:11px;opacity:0.8;margin-bottom:4px;">[${activeScopeTags.join(" • ")}]</div>`
     : "";
 
-  appendRagMessage("user", `${scopePrefix}${q}`);
+  if (!isContinuation) appendRagMessage("user", `${scopePrefix}${q}`);
   const thinkingMsg = appendRagMessage(
     "bot",
     `<span class="rag-typing"><span class="pulse-dot"></span> جاري البحث في أخبار مصر وتجهيز الإجابة...</span>`
@@ -1427,6 +1604,8 @@ async function handleRagQuestion(questionText) {
           governorate: govFilter || null,
           category: catFilter || null,
           days: daysFilter,
+          history: historyForRequest,
+          discovery_approved: discoveryApproved,
         }),
       });
 
@@ -1482,8 +1661,9 @@ async function handleRagQuestion(questionText) {
           if (finalResult.sources && finalResult.sources.length) {
             const sourcesContainer = document.createElement("div");
             sourcesContainer.className = "rag-sources";
+            const relatedOnly = finalResult.related_results_only || finalResult.sources.some((source) => source.related_only);
             sourcesContainer.innerHTML = `
-              <span class="rag-sources-title">المصادر والأدلة المقتبسة (${finalResult.sources.length}):</span>
+              <span class="rag-sources-title">${relatedOnly ? "نتائج قريبة غير مؤكدة" : `المصادر والأدلة المقتبسة (${finalResult.sources.length}):`}</span>
               ${finalResult.sources
                 .slice(0, 5)
                 .map(
@@ -1510,7 +1690,14 @@ async function handleRagQuestion(questionText) {
             `;
             botMsg.appendChild(sourcesContainer);
           }
+          if (finalResult.needs_discovery_approval) {
+            appendDiscoveryApprovalActions(botMsg, q, historyForRequest);
+          } else {
+            rememberTurn(finalResult.answer || accumulatedText);
+          }
           if (container) container.scrollTop = container.scrollHeight;
+        } else {
+          if (!finalResult || !finalResult.needs_discovery_approval) rememberTurn(accumulatedText);
         }
         return;
       }
@@ -1527,13 +1714,20 @@ async function handleRagQuestion(questionText) {
         governorate: govFilter || null,
         category: catFilter || null,
         days: daysFilter,
+        history: historyForRequest,
+        discovery_approved: discoveryApproved,
       }),
     });
 
     if (ragRes.ok) {
       const data = await ragRes.json();
       if (thinkingMsg) thinkingMsg.remove();
-      appendRagMessage("bot", data.answer || "تم استرجاع النتائج.", data.sources || []);
+      const botMsg = appendRagMessage("bot", data.answer || "تم استرجاع النتائج.", data.sources || []);
+      if (data.needs_discovery_approval) {
+        appendDiscoveryApprovalActions(botMsg, q, historyForRequest);
+      } else {
+        rememberTurn(data.answer || "تم استرجاع النتائج.");
+      }
       return;
     }
 
@@ -1576,7 +1770,9 @@ async function handleRagQuestion(questionText) {
 
     if (thinkingMsg) thinkingMsg.remove();
     if (!sources.length) {
-      appendRagMessage("bot", "لم أجد أخبارًا مطابقة لهذا السؤال في الفلتر الحالي؛ جرّب تغيير القسم أو المحافظة.");
+      const fallbackAnswer = "لم أجد أخبارًا مطابقة لهذا السؤال في الفلتر الحالي؛ جرّب تغيير القسم أو المحافظة.";
+      appendRagMessage("bot", fallbackAnswer);
+      rememberTurn(fallbackAnswer);
       return;
     }
 
@@ -1589,6 +1785,7 @@ async function handleRagQuestion(questionText) {
       `إليك أبرز ما ورد في قاعدة البيانات حول سؤالك:<br/><br/>${bullets}`,
       sources
     );
+    rememberTurn(`إليك أبرز ما ورد في قاعدة البيانات حول سؤالك: ${bullets}`);
   } catch (err) {
     if (thinkingMsg) thinkingMsg.remove();
     appendRagMessage("bot", "حدث خطأ أثناء الاتصال بالسيرفر؛ تأكد من تشغيل الـ API.");
@@ -1617,6 +1814,7 @@ async function handleRagQuestion(questionText) {
       if (box) {
         box.innerHTML = `<div class="rag-msg rag-msg-bot"><div class="rag-bubble">تم مسح المحادثة. اسألني أي سؤال جديد عن أخبار ومحافظات مصر!</div></div>`;
       }
+      ragConversationHistory.length = 0;
     });
   }
 
@@ -1708,40 +1906,31 @@ async function handleRagQuestion(questionText) {
     });
   }
 
-  let socialSearchTimer = null;
-  const socialSearchEl = document.getElementById("social-search");
-  if (socialSearchEl) {
-    socialSearchEl.addEventListener("input", (e) => {
-      clearTimeout(socialSearchTimer);
-      socialSearchTimer = setTimeout(() => loadSocialNews(e.target.value, currentSocialPlatform), 280);
+  let telegramSearchTimer = null;
+  const telegramSearchEl = document.getElementById("telegram-search");
+  if (telegramSearchEl) {
+    telegramSearchEl.addEventListener("input", (e) => {
+      clearTimeout(telegramSearchTimer);
+      telegramSearchTimer = setTimeout(() => loadTelegramNews(e.target.value), 280);
     });
   }
 
-  document.querySelectorAll(".socbtn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".socbtn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      const q = socialSearchEl ? socialSearchEl.value : "";
-      loadSocialNews(q, btn.dataset.splat);
-    });
-  });
-
-  const refreshSocialBtn = document.getElementById("btn-refresh-social");
-  if (refreshSocialBtn) {
-    refreshSocialBtn.addEventListener("click", async () => {
-      const origText = refreshSocialBtn.textContent;
-      refreshSocialBtn.disabled = true;
-      refreshSocialBtn.textContent = "⏳ جاري السحب والتحليل...";
+  const refreshTelegramBtn = document.getElementById("btn-refresh-telegram");
+  if (refreshTelegramBtn) {
+    refreshTelegramBtn.addEventListener("click", async () => {
+      const origText = refreshTelegramBtn.textContent;
+      refreshTelegramBtn.disabled = true;
+      refreshTelegramBtn.textContent = "⏳ جاري السحب والتحليل...";
       try {
-        await fetch("/api/admin/ingest-social?limit=3", { method: "POST" });
-        const q = socialSearchEl ? socialSearchEl.value : "";
-        await loadSocialNews(q, currentSocialPlatform);
+        await fetch("/api/admin/ingest-telegram?limit=3", { method: "POST" });
+        const q = telegramSearchEl ? telegramSearchEl.value : "";
+        await loadTelegramNews(q);
         loadOverview();
       } catch (err) {
-        console.error("Failed refreshing social news:", err);
+        console.error("Failed refreshing Telegram news:", err);
       } finally {
-        refreshSocialBtn.disabled = false;
-        refreshSocialBtn.textContent = origText;
+        refreshTelegramBtn.disabled = false;
+        refreshTelegramBtn.textContent = origText;
       }
     });
   }

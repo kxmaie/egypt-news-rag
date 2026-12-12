@@ -125,22 +125,5 @@
       "handle": "AlAhramGate",
       "egypt_focus": true
     }
-  ],
-  "reddit_subreddits": [
-    {
-      "source_name": "ريديت مصر (r/Egypt)",
-      "subreddit": "Egypt"
-    },
-    {
-      "source_name": "ريديت اقتصاد مصر (r/PersonalFinanceEgypt)",
-      "subreddit": "PersonalFinanceEgypt"
-    }
-  ],
-  "rss_feeds": [
-    {
-      "source_name": "جوجل نيوز مصر (سوشيال/مُجمّع)",
-      "platform": "google_news",
-      "url": "https://news.google.com/rss?hl=ar&gl=EG&ceid=EG:ar"
-    }
   ]
 }

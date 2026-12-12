@@ -373,8 +373,14 @@ def discover_latest_egypt_news_shorts(
     return discovered
 
 
-def search_youtube_on_demand(question: str, limit: int = 3) -> list[dict[str, Any]]:
-    """Fast on-demand live YouTube search fallback when a user asks about a video/channel not yet in DB."""
+def search_youtube_on_demand(
+    question: str,
+    limit: int = 3,
+    *,
+    transcript_only: bool = False,
+    trusted_channels_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Search YouTube live; strict mode returns only relevant, transcript-backed evidence."""
     clean_q = re.sub(r"[؟?!.،,:;\"'()]+", " ", question or "").strip()
     stop_words = {
         "اخر", "آخر", "أخر", "احدث", "أحدث", "جديد", "فيديو", "الفيديو", "فيديوهات", "الفيديوهات",
@@ -384,6 +390,11 @@ def search_youtube_on_demand(question: str, limit: int = 3) -> list[dict[str, An
     }
     words = [w for w in clean_q.split() if w not in stop_words]
     search_term = " ".join(words).strip() or clean_q
+    if transcript_only and not any(
+        marker in _normalize_arabic_for_match(search_term)
+        for marker in ("مصر", "قاهره", "جيزه", "اسكندريه", "محافظه", "مصري")
+    ):
+        search_term = f"{search_term} أخبار مصر"
     if not search_term:
         return []
 
@@ -411,6 +422,16 @@ def search_youtube_on_demand(question: str, limit: int = 3) -> list[dict[str, An
                     continue
                 duration = int(entry.get("duration") or 0)
                 channel_name = (entry.get("channel") or entry.get("uploader") or "يوتيوب").strip()
+                if trusted_channels_only:
+                    channel_norm = _normalize_arabic_for_match(channel_name).lower()
+                    trusted_hints = (
+                        "اليوم السابع", "youm7", "المصري اليوم", "almasryalyoum", "masry alyoum",
+                        "القاهرة 24", "cairo24", "العربية مصر", "alarabiya egypt", "extranews",
+                        "اكسترا نيوز", "صدى البلد", "sada elbalad", "القاهرة الاخبارية", "alqahera",
+                        "baladtv", "بلد tv",
+                    )
+                    if not any(_normalize_arabic_for_match(hint).lower() in channel_norm for hint in trusted_hints):
+                        continue
                 source_name = f"{channel_name} (يوتيوب)" if "(يوتيوب)" not in channel_name else channel_name
                 is_short = 0 < duration <= 75
                 canonical_url = (
@@ -418,10 +439,18 @@ def search_youtube_on_demand(question: str, limit: int = 3) -> list[dict[str, An
                     if is_short
                     else f"https://www.youtube.com/watch?v={vid_id}"
                 )
-                # Fast transcript lookup for the top result only so live chat stays snappy
-                transcript = extract_video_transcript(vid_id) if len(results) < 1 else None
-                summary = (transcript[:320] if transcript and len(transcript) > 40 else f"فيديو من قناة {channel_name}: {title}")
-                chunk_text = f"عنوان الفيديو: {title}\nالمصدر: {source_name}\nالملخص: {summary}"
+                # Strict fallback mode reads captions from each bounded candidate;
+                # titles alone are discovery metadata, never answer evidence.
+                transcript = extract_video_transcript(vid_id) if (transcript_only or len(results) < 1) else None
+                if transcript_only and (not transcript or len(transcript.strip()) < 80):
+                    continue
+                summary = transcript[:1200] if transcript and len(transcript) > 40 else f"فيديو من قناة {channel_name}: {title}"
+                evidence_text = transcript[:7000] if transcript else title
+                chunk_text = f"عنوان الفيديو: {title}\nالمصدر: {source_name}\nنص التفريغ: {evidence_text}"
+                upload_date = entry.get("upload_date") or entry.get("release_date")
+                published_at = None
+                if upload_date and re.fullmatch(r"\d{8}", str(upload_date)):
+                    published_at = f"{str(upload_date)[:4]}-{str(upload_date)[4:6]}-{str(upload_date)[6:8]}"
                 results.append(
                     {
                         "article_id": -(idx + 1),
@@ -431,10 +460,14 @@ def search_youtube_on_demand(question: str, limit: int = 3) -> list[dict[str, An
                         "category": "فيديو",
                         "tone": "خبري موضوعي",
                         "governorate": None,
-                        "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                        "published_at": published_at,
                         "canonical_url": canonical_url,
                         "score": 1.0 - (idx * 0.05),
                         "chunks": [chunk_text],
+                        "transcript_text": transcript or "",
+                        "evidence_type": "youtube_transcript" if transcript else "title_only",
+                        "source_type": "youtube",
+                        "source_id": vid_id,
                         "relaxation_type": "youtube_live_search",
                     }
                 )

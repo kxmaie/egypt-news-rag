@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import OrderedDict
 from collections.abc import Callable, Generator
 from datetime import date, datetime, timedelta
@@ -38,6 +39,7 @@ from src.llm_analyzer import (
     _tokenize_for_grounding,
     get_llm_config,
 )
+from src.rag_evidence_assessment import assess_evidence, build_contract_answer, detect_question_contract
 
 logger = logging.getLogger("egypt_news_rag_engine")
 
@@ -52,12 +54,20 @@ class RAGResponseCache:
         self.ttl = ttl_seconds
         self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
-    def _make_key(self, question: str, governorate: str | None, category: str | None) -> str:
+    def _make_key(self, question: str, governorate: str | None, category: str | None,
+                  days: int | None = None, top_k: int = 5,
+                  history: list[dict[str, str]] | None = None,
+                  discovery_approved: bool = False) -> str:
         q_norm = _normalize_arabic_for_match(question.strip().lower())
-        return f"{q_norm}|{governorate or ''}|{category or ''}"
+        history_key = json.dumps(history or [], ensure_ascii=False, sort_keys=True)
+        today_cairo = datetime.now(CAIRO_TZ).date().isoformat()
+        return f"{q_norm}|{governorate or ''}|{category or ''}|{days}|{top_k}|{today_cairo}|{history_key}|discovery={int(discovery_approved)}"
 
-    def get(self, question: str, governorate: str | None = None, category: str | None = None) -> dict[str, Any] | None:
-        key = self._make_key(question, governorate, category)
+    def get(self, question: str, governorate: str | None = None, category: str | None = None,
+            days: int | None = None, top_k: int = 5,
+            history: list[dict[str, str]] | None = None,
+            discovery_approved: bool = False) -> dict[str, Any] | None:
+        key = self._make_key(question, governorate, category, days, top_k, history, discovery_approved)
         entry = self._cache.get(key)
         if not entry:
             return None
@@ -68,8 +78,11 @@ class RAGResponseCache:
         self._cache.move_to_end(key)
         return json.loads(json.dumps(val))
 
-    def set(self, question: str, val: dict[str, Any], governorate: str | None = None, category: str | None = None) -> None:
-        key = self._make_key(question, governorate, category)
+    def set(self, question: str, val: dict[str, Any], governorate: str | None = None, category: str | None = None,
+            days: int | None = None, top_k: int = 5,
+            history: list[dict[str, str]] | None = None,
+            discovery_approved: bool = False) -> None:
+        key = self._make_key(question, governorate, category, days, top_k, history, discovery_approved)
         if key in self._cache:
             self._cache.move_to_end(key)
         self._cache[key] = (time.time(), json.loads(json.dumps(val)))
@@ -96,7 +109,8 @@ RAG_SYSTEM_PROMPT = """أنت المساعد الذكي الرسمي لمنصة 
    - إذا تضمن السؤال طلبًا لطرح سؤال في ختام الإجابة، التزم بطرحه في نهاية الرد تمامًا.
 4. إذا لم تجد في السياق تفاصيل كافية عن الموضوع أو المحافظة أو السلعة المطلوبة، قل بوضوح وبلا تردد: "لا تتوفر في الأخبار المرصودة حاليًا تفاصيل كافية حول هذا الموضوع"، ولا تستنتج أو تفترض معلومات من مواضيع أخرى.
 5. تجنب تمامًا المقدمات الإنشائية مثل "الخبر الأول يتحدث عن". ادخل في صلب الإجابة مباشرة.
-6. يُمنع منعًا باتًا استخدام أي حروف صينية أو أجنبية."""
+6. يُمنع منعًا باتًا استخدام أي حروف صينية أو أجنبية.
+7. إذا كان المصدر فيديو يوتيوب، انسب المعلومة إلى القناة أو المتحدث في الفيديو، ولا تعرضها كحقيقة مستقلة مؤكدة. استخدم نص التفريغ فقط كدليل، واذكر تاريخ النشر إذا كان متاحًا."""
 
 
 def get_ollama_base_host() -> str:
@@ -137,7 +151,9 @@ def _normalize_vector(vec: list[float]) -> list[float]:
     return [round(v / norm, 6) for v in vec]
 
 
-_QUERY_EMBED_CACHE: dict[str, list[float]] = {}
+_QUERY_EMBED_CACHE: OrderedDict[str, list[float]] = OrderedDict()
+_QUERY_EMBED_CACHE_MAXSIZE = 512
+_QUERY_EMBED_CACHE_LOCK = threading.Lock()
 
 
 def embed_texts_ollama(
@@ -148,8 +164,13 @@ def embed_texts_ollama(
     """Generate unit-normalized embeddings for a list of texts using Ollama /api/embed."""
     if not texts:
         return []
-    if len(texts) == 1 and texts[0] in _QUERY_EMBED_CACHE:
-        return [_QUERY_EMBED_CACHE[texts[0]]]
+    cache_key = f"{model}:{' '.join(texts[0].split())}" if len(texts) == 1 else None
+    if cache_key:
+        with _QUERY_EMBED_CACHE_LOCK:
+            cached_vector = _QUERY_EMBED_CACHE.get(cache_key)
+            if cached_vector is not None:
+                _QUERY_EMBED_CACHE.move_to_end(cache_key)
+                return [cached_vector]
 
     base_host = get_ollama_base_host()
     embed_url = f"{base_host}/api/embed"
@@ -170,8 +191,12 @@ def embed_texts_ollama(
         for v in raw_vecs:
             all_vecs.append(_normalize_vector(v))
 
-    if len(texts) == 1 and all_vecs:
-        _QUERY_EMBED_CACHE[texts[0]] = all_vecs[0]
+    if cache_key and all_vecs:
+        with _QUERY_EMBED_CACHE_LOCK:
+            _QUERY_EMBED_CACHE[cache_key] = all_vecs[0]
+            _QUERY_EMBED_CACHE.move_to_end(cache_key)
+            while len(_QUERY_EMBED_CACHE) > _QUERY_EMBED_CACHE_MAXSIZE:
+                _QUERY_EMBED_CACHE.popitem(last=False)
     return all_vecs
 
 
@@ -427,7 +452,215 @@ def sync_rag_chunks_and_embeddings(
 def _dot_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0
-    return sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return sum(a * b for a, b in zip(vec_a, vec_b)) / (norm_a * norm_b)
+
+
+def _discover_youtube_evidence(
+    question: str,
+    limit: int = 3,
+    target_date: str | None = None,
+    days: int | None = None,
+    parse_question_date: bool = True,
+) -> list[dict[str, Any]]:
+    """Bounded live fallback: discover trusted Egyptian news videos, fetch captions, rerank, then return evidence."""
+    if os.environ.get("RAG_YOUTUBE_ON_DEMAND_ENABLED", "true").strip().lower() not in {"1", "true", "yes", "on"}:
+        return []
+    normalized_question = _normalize_arabic_for_match(question)
+    if parse_question_date:
+        target_date = target_date or _extract_target_date_from_question(normalized_question)
+    if not days:
+        days = _extract_timeframe_days_and_date(normalized_question)[0]
+    try:
+        from src.youtube_collector import search_youtube_on_demand
+
+        candidates = search_youtube_on_demand(
+            question,
+            limit=max(3, min(6, limit + 3)),
+            transcript_only=True,
+            trusted_channels_only=True,
+        )
+    except Exception as exc:
+        logger.warning("Live YouTube discovery failed: %s", exc)
+        return []
+
+    now_cairo = datetime.now(CAIRO_TZ).date()
+    if target_date:
+        candidates = [item for item in candidates if str(item.get("published_at") or "")[:10] == target_date]
+    elif days and days > 0:
+        min_date = now_cairo - timedelta(days=int(days) - 1)
+        candidates = [
+            item for item in candidates
+            if item.get("published_at") and min_date.isoformat() <= str(item["published_at"])[:10] <= now_cairo.isoformat()
+        ]
+    if not candidates:
+        return []
+
+    texts = [str(item.get("transcript_text") or "")[:7000] for item in candidates]
+    query_vec: list[float] = []
+    text_vecs: list[list[float]] = []
+    try:
+        vectors = embed_texts_ollama([question, *texts])
+        if vectors:
+            query_vec, text_vecs = vectors[0], vectors[1:]
+    except Exception as exc:
+        logger.info("Could not semantically rerank live YouTube transcripts; using lexical reranking: %s", exc)
+
+    query_tokens = _extract_query_tokens(question)
+    ranked: list[tuple[float, dict[str, Any]]] = []
+    for index, item in enumerate(candidates):
+        transcript = texts[index]
+        content_tokens = _tokenize_for_grounding(f"{item.get('title', '')} {transcript}")
+        lexical = len(query_tokens & content_tokens) / max(1, len(query_tokens))
+        semantic = _dot_similarity(query_vec, text_vecs[index]) if index < len(text_vecs) else 0.0
+        # A transcript must show either clear semantic relevance or meaningful word overlap.
+        if semantic < 0.38 and lexical < 0.20:
+            continue
+        item["semantic_similarity"] = round(semantic, 4)
+        item["lexical_similarity"] = round(lexical, 4)
+        item["score"] = round(0.70 * semantic + 0.30 * lexical, 4)
+        ranked.append((item["score"], item))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in ranked[:limit]]
+
+
+def _discover_configured_telegram_evidence(
+    question: str,
+    limit: int = 4,
+    target_date: str | None = None,
+    days: int | None = None,
+) -> list[dict[str, Any]]:
+    """Search recent posts from configured public Telegram channels."""
+    try:
+        from src.telegram_collector import fetch_telegram_channel_posts, load_telegram_sources_config
+        config = load_telegram_sources_config()
+    except Exception as exc:
+        logger.info("Configured Telegram discovery is unavailable: %s", exc)
+        return []
+
+    channels = [
+        (str(ch.get("source_name") or f"@{ch.get('handle', '')} (تليجرام)"), str(ch.get("handle") or "").strip())
+        for ch in (config.get("telegram_channels") or [])[:16]
+    ]
+    channels = [(name, handle) for name, handle in channels if handle]
+    gathered: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="rag-telegram-discovery") as pool:
+        futures = {pool.submit(fetch_telegram_channel_posts, handle, 3): name for name, handle in channels}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                posts = future.result()
+            except Exception as exc:
+                logger.debug("On-demand Telegram discovery failed for %s: %s", name, exc)
+                continue
+            for post in posts:
+                title = str(post.get("title") or "").strip()
+                body = str(post.get("content_text") or "").strip()
+                url = str(post.get("canonical_url") or "").strip()
+                if not title or not url:
+                    continue
+                pub = post.get("published_at")
+                pub_text = pub.isoformat() if hasattr(pub, "isoformat") else str(pub or "")
+                if target_date and pub_text[:10] != target_date:
+                    continue
+                if not target_date and days and days > 0:
+                    try:
+                        published_day = date.fromisoformat(pub_text[:10])
+                    except ValueError:
+                        continue
+                    today = datetime.now(CAIRO_TZ).date()
+                    if not today - timedelta(days=int(days) - 1) <= published_day <= today:
+                        continue
+                evidence_text = body if len(body) >= 45 else title
+                gathered.append({
+                    "article_id": -(20000 + len(gathered)),
+                    "title": title,
+                    "summary_generated": body[:1000] or title,
+                    "source_name": name,
+                    "category": "أخبار عامة",
+                    "tone": "غير محدد",
+                    "governorate": None,
+                    "published_at": pub_text or None,
+                    "canonical_url": url,
+                    "score": 0.0,
+                    "chunks": [f"العنوان: {title}\nالمصدر: {name}\nالنص: {evidence_text[:4000]}"],
+                    "transcript_text": "",
+                    "evidence_type": "telegram_post",
+                    "source_type": "telegram",
+                    "relaxation_type": "telegram_live_search",
+                })
+
+    if not gathered:
+        return []
+    query_tokens = _extract_query_tokens(question)
+    texts = [" ".join([item["title"], item["summary_generated"], *item["chunks"]]) for item in gathered]
+    lexical_scores = [len(query_tokens & _tokenize_for_grounding(text)) / max(1, len(query_tokens)) for text in texts]
+    likely = sorted(range(len(gathered)), key=lambda i: lexical_scores[i], reverse=True)[:16]
+    query_vec: list[float] = []
+    text_vecs: list[list[float]] = []
+    try:
+        vectors = embed_texts_ollama([question, *(texts[i] for i in likely)])
+        if vectors:
+            query_vec, text_vecs = vectors[0], vectors[1:]
+    except Exception as exc:
+        logger.info("Could not semantically rerank live Telegram results; using lexical reranking: %s", exc)
+
+    ranked: list[tuple[float, dict[str, Any]]] = []
+    for vector_index, source_index in enumerate(likely):
+        item = gathered[source_index]
+        lexical = lexical_scores[source_index]
+        semantic = _dot_similarity(query_vec, text_vecs[vector_index]) if vector_index < len(text_vecs) else 0.0
+        if semantic < 0.34 and lexical < 0.16:
+            continue
+        item["semantic_similarity"] = round(semantic, 4)
+        item["lexical_similarity"] = round(lexical, 4)
+        item["score"] = round(0.70 * semantic + 0.30 * lexical, 4)
+        ranked.append((item["score"], item))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in ranked[:limit]]
+
+
+def _discover_additional_evidence(
+    question: str,
+    limit: int = 6,
+    target_date: str | None = None,
+    days: int | None = None,
+    parse_question_date: bool = True,
+) -> list[dict[str, Any]]:
+    """Search configured newspaper publishers, Telegram channels, and trusted news-video channels."""
+    try:
+        from src.on_demand_search import search_configured_publishers
+        publisher_articles = search_configured_publishers(question, limit=min(5, max(1, limit)))
+    except Exception as exc:
+        logger.info("Configured newspaper discovery is unavailable: %s", exc)
+        publisher_articles = []
+    telegram = _discover_configured_telegram_evidence(
+        question,
+        limit=min(4, max(1, limit)),
+        target_date=target_date,
+        days=days,
+    )
+    videos = _discover_youtube_evidence(
+        question,
+        limit=min(3, max(1, limit)),
+        target_date=target_date,
+        days=days,
+        parse_question_date=parse_question_date,
+    )
+    combined: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for item in sorted([*publisher_articles, *telegram, *videos], key=lambda candidate: float(candidate.get("score") or candidate.get("lexical_similarity") or 0.0), reverse=True):
+        url = str(item.get("canonical_url") or "")
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        combined.append(item)
+        if len(combined) >= limit:
+            break
+    return combined
 
 
 _QUESTION_STOPWORDS = {
@@ -457,6 +690,12 @@ _ARABIC_WEEKDAYS: dict[str, int] = {
     "الاحد": 6,
 }
 
+_ARABIC_WEEKDAY_ALIASES: dict[str, int] = {
+    "التلات": 1, "تلات": 1, "الثلاث": 1, "ثلاث": 1,
+    "الاربع": 2, "اربع": 2, "الاربعا": 2,
+    "الجمعه": 4, "الجمعة": 4, "الحد": 6,
+}
+
 _ARABIC_MONTH_NAMES: dict[str, int] = {
     "يناير": 1, "فبراير": 2, "مارس": 3, "ابريل": 4, "مايو": 5, "يونيو": 6,
     "يوليو": 7, "اغسطس": 8, "سبتمبر": 9, "اكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12,
@@ -479,8 +718,13 @@ def _extract_target_date_from_question(norm_q: str) -> str | None:
     clean_words = clean_q.split()
     words_set = set(clean_words)
 
-    # 2. Day before yesterday ('أول امبارح' / 'اول انبارح' / 'اول النبارح' / 'أول أمس')
-    if any(p in clean_q for p in ("اول امبارح", "اول انبارح", "اول النبارح", "اول البارح", "اول امس", "قبل امبارح", "قبل انبارح", "قبل النبارح", "قبل امس")):
+    # Repeated "اول" advances one extra day: "اول اول امبارح" = three days ago.
+    repeated_yesterday = re.search(r"(?:^|\s)((?:اول\s+)+)(?:امبارح|انبارح|النبارح|البارح|امس)(?:$|\s)", clean_q)
+    if repeated_yesterday:
+        first_count = len(re.findall(r"اول", repeated_yesterday.group(1)))
+        return (today - timedelta(days=1 + first_count)).isoformat()
+    # 2. Day before yesterday ('أول امبارح' / 'قبل امبارح')
+    if any(p in clean_q for p in ("قبل امبارح", "قبل انبارح", "قبل النبارح", "قبل امس")):
         return (today - timedelta(days=2)).isoformat()
 
     # 3. Yesterday ('امبارح' / 'انبارح' / 'النبارح' / 'البارح' / 'أمس' / 'البارحة')
@@ -493,6 +737,8 @@ def _extract_target_date_from_question(norm_q: str) -> str | None:
     if words_set.intersection(today_words):
         if "سوق" not in words_set:  # Avoid matching 'سوق اليوم الواحد'
             return today.isoformat()
+    if re.search(r"\b(?:عدد|اجمالي|كم|كام)\b.*\b(?:اخبار|الاخبار)\b.*\b(?:اليومي|اليوميه)\b", clean_q):
+        return today.isoformat()
 
     # 5. Tomorrow ('بكره' / 'بكرا' / 'غدا' / 'غداً')
     tomorrow_words = {"بكره", "بكرا", "غدا", "غداً"}
@@ -500,7 +746,8 @@ def _extract_target_date_from_question(norm_q: str) -> str | None:
         return (today + timedelta(days=1)).isoformat()
 
     # 6. Arabic Weekday ('يوم الخميس' / 'الخميس اللي فات' / 'الجمعه')
-    for day_name, target_wd in _ARABIC_WEEKDAYS.items():
+    weekday_names = {**_ARABIC_WEEKDAYS, **_ARABIC_WEEKDAY_ALIASES}
+    for day_name, target_wd in weekday_names.items():
         if day_name == "السبت" and "السبت الممتاز" in clean_q:
             continue
         if re.search(rf"(?:^|\s)(?:و|ف|ب|ل)?(?:يوم\s+)?{re.escape(day_name)}(?:$|\s)", clean_q):
@@ -539,11 +786,12 @@ def _extract_target_date_from_question(norm_q: str) -> str | None:
 _KNOWN_SOURCES = ("اليوم السابع", "المصري اليوم", "القاهرة 24", "الشروق", "الوطن", "مصراوي")
 
 _TOPIC_KEYWORDS = {
-    "خدمات ومرافق": ("خدمي", "خدميه", "خدمات", "مرافق", "مياه شرب", "صرف صحي", "انقطاع كهرباء", "انقطاع مياه"),
+    "صرف صحي": ("الصرف الصحي", "صرف صحي", "محطات الصرف", "مياه الصرف"),
+    "مياه شرب": ("مياه شرب", "انقطاع مياه"),
+    "خدمات ومرافق": ("خدمي", "خدميه", "خدمات", "مرافق", "انقطاع كهرباء"),
     "مستشفيات": ("مستشف", "مستشفيات", "رعايه صحيه", "تأمين صحي", "تامين صحي"),
     "امتحانات": ("امتحان", "امتحانات", "مناهج", "ثانويه عامه"),
     "تعليم": ("تعليم", "مدارس", "جامعه", "جامعات", "طلاب"),
-    "صرف صحي": ("صرف صحي", "مياه شرب", "انقطاع مياه", "صرف"),
     "طرق ومواصلات": ("طرق", "كباري", "محاور", "ازدحام", "مرور"),
     "سكك حديدية": ("قطار", "قطارات", "سكه حديد", "سكك حديديه", "مترو"),
     "أسعار": ("اسعار", "سعر", "غلاء", "سلع", "تموين"),
@@ -710,6 +958,42 @@ def _detect_all_governorates_from_text(norm_q: str) -> list[str]:
     return found
 
 
+def _detect_city_mentions(norm_q: str) -> list[tuple[str, str]]:
+    """Return distinct city mentions in a query, preferring longer names over aliases."""
+    matches: list[tuple[int, int, str, str]] = []
+    for city_name, gov_name in _EGYPT_CITIES_TO_GOV.items():
+        normalized_city = _normalize_arabic_for_match(city_name)
+        pattern = rf"(?<![\w\u0621-\u064A]){re.escape(normalized_city)}(?![\w\u0621-\u064A])"
+        for match in re.finditer(pattern, norm_q):
+            matches.append((match.start(), match.end(), city_name, gov_name))
+    selected: list[tuple[str, str]] = []
+    occupied: list[tuple[int, int]] = []
+    for start, end, city_name, gov_name in sorted(matches, key=lambda item: item[1] - item[0], reverse=True):
+        if any(start < right and end > left for left, right in occupied):
+            continue
+        canonical = _normalize_arabic_for_match(city_name)
+        if any(_normalize_arabic_for_match(existing[0]) == canonical for existing in selected):
+            continue
+        selected.append((city_name, gov_name))
+        occupied.append((start, end))
+    return sorted(selected, key=lambda item: norm_q.find(_normalize_arabic_for_match(item[0])))
+
+
+def _item_mentions_city(item: dict[str, Any], city_name: str) -> bool:
+    item_text = _normalize_arabic_for_match(" ".join([
+        str(item.get("title") or ""), str(item.get("summary_generated") or ""),
+        " ".join(str(chunk) for chunk in (item.get("chunks") or [])),
+    ]))
+    normalized_city = _normalize_arabic_for_match(city_name)
+    aliases = {
+        _normalize_arabic_for_match(alias)
+        for alias, _ in _EGYPT_CITIES_TO_GOV.items()
+        if _normalize_arabic_for_match(alias) in normalized_city
+        or normalized_city in _normalize_arabic_for_match(alias)
+    }
+    return any(alias and alias in item_text for alias in aliases)
+
+
 def _detect_source_from_text(norm_q: str) -> str | None:
     for src in _KNOWN_SOURCES:
         if _normalize_arabic_for_match(src) in norm_q:
@@ -737,7 +1021,12 @@ def _extract_timeframe_days_and_date(norm_q: str) -> tuple[int | None, str | Non
         if stripped:
             clean_words.add(stripped)
 
-    if any(p in clean_q for p in ("اول امبارح", "اول انبارح", "اول النبارح", "اول البارح", "اول امس", "قبل امبارح", "قبل انبارح", "قبل النبارح")):
+    repeated_yesterday = re.search(r"(?:^|\s)((?:اول\s+)+)(?:امبارح|انبارح|النبارح|البارح|امس)(?:$|\s)", clean_q)
+    if repeated_yesterday:
+        first_count = len(re.findall(r"اول", repeated_yesterday.group(1)))
+        days_ago = 1 + first_count
+        return days_ago, (today - timedelta(days=days_ago)).isoformat()
+    if any(p in clean_q for p in ("قبل امبارح", "قبل انبارح", "قبل النبارح")):
         return 2, (today - timedelta(days=2)).isoformat()
 
     yesterday_words = {"امس", "امبارح", "انبارح", "النبارح", "البارح", "البارحه", "البارحة", "وانبارح", "وامبارح", "وامس"}
@@ -746,6 +1035,8 @@ def _extract_timeframe_days_and_date(norm_q: str) -> tuple[int | None, str | Non
 
     today_words = {"اليوم", "النهارده", "النهاردة", "النهاردا", "واليوم", "والنهارده", "والنهاردة"}
     if clean_words.intersection(today_words) or any(p in clean_q for p in ("خلال اليوم", "اخر 24 ساعه", "خلال 24 ساعه", "طب والنهارده", "طب النهارده")):
+        return 1, today.isoformat()
+    if re.search(r"\b(?:عدد|اجمالي|كم|كام)\b.*\b(?:اخبار|الاخبار)\b.*\b(?:اليومي|اليوميه)\b", clean_q):
         return 1, today.isoformat()
 
     if any(p in clean_q for p in ("اخر يومين", "خلال يومين", "يومين")):
@@ -1008,6 +1299,60 @@ def _build_deterministic_stats_answer_html(
     return "<br/>".join(lines)
 
 
+def _extract_two_day_comparison(question: str) -> tuple[str, str] | None:
+    """Resolve explicit yesterday vs. day-before-yesterday comparisons to two dates."""
+    query = _normalize_arabic_for_match(question)
+    if not any(marker in query for marker in ("قارن", "مقارنه", "الفرق بين")):
+        return None
+    has_yesterday = bool(re.search(r"(?<!اول\s)(?:امبارح|انبارح|النبارح|امس)", query))
+    day_before = re.search(r"((?:اول\s+)+)(?:امبارح|انبارح|النبارح|امس)", query)
+    if not has_yesterday or not day_before:
+        return None
+    today = datetime.now(CAIRO_TZ).date()
+    first_count = len(re.findall(r"اول", day_before.group(1)))
+    return (today - timedelta(days=1)).isoformat(), (today - timedelta(days=1 + first_count)).isoformat()
+
+
+def _build_date_comparison_stats(date_a: str, date_b: str) -> str:
+    """Return deterministic totals and category breakdowns for two publication dates."""
+    with psycopg2.connect(**get_db_config(), cursor_factory=RealDictCursor, connect_timeout=10) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT (published_at AT TIME ZONE 'Africa/Cairo')::date AS news_date,
+                       COALESCE(category, 'أخبار عامة') AS category, COUNT(*) AS cnt
+                FROM analyzed_articles
+                WHERE (published_at AT TIME ZONE 'Africa/Cairo')::date IN (%s::date, %s::date)
+                GROUP BY news_date, category
+                ORDER BY news_date DESC, cnt DESC;
+                """,
+                (date_a, date_b),
+            )
+            rows = [dict(row) for row in cur.fetchall()]
+
+    by_date: dict[str, list[dict[str, Any]]] = {date_a: [], date_b: []}
+    for row in rows:
+        row_date = row["news_date"].isoformat()
+        by_date.setdefault(row_date, []).append(row)
+    sections = []
+    totals = {}
+    for requested_date in (date_a, date_b):
+        date_rows = by_date.get(requested_date, [])
+        total = sum(int(row["cnt"]) for row in date_rows)
+        totals[requested_date] = total
+        distribution = " • ".join(
+            f"<strong>{row['category']}:</strong> {int(row['cnt'])}" for row in date_rows
+        ) or "لا توجد أخبار مسجلة لهذا التاريخ"
+        sections.append(
+            f"📊 <strong>إجمالي الأخبار بتاريخ {requested_date}:</strong> <strong>{total} خبر</strong><br/>"
+            f"• توزيع الأقسام: {distribution}"
+        )
+    delta = totals[date_a] - totals[date_b]
+    delta_text = f"اليوم الأول أكثر بـ {delta} خبر" if delta > 0 else f"اليوم الثاني أكثر بـ {abs(delta)} خبر" if delta < 0 else "الإجمالي متساوٍ في اليومين"
+    sections.append(f"📈 <strong>المقارنة:</strong> {delta_text}.")
+    return "<br/><br/>".join(sections)
+
+
 def _fetch_high_impact_highlights(target_date: str | None = None, limit: int = 5) -> dict[str, Any]:
     """Retrieve verified high-impact and trending national news with priority scoring and story deduplication."""
     with psycopg2.connect(**get_db_config(), cursor_factory=RealDictCursor, connect_timeout=10) as conn:
@@ -1233,6 +1578,7 @@ _GENERIC_QUERY_MODIFIERS = {
     "طب", "طيب", "طبقا", "يعني", "كدا", "كده", "حاجه", "حاجة", "وان", "فين", "ليه", "ازاي", "ازيك",
     "قارن", "مقارنة", "مقارنه", "واذكر", "اذكر", "ذكر", "تاريخ", "مصدر", "مصدره", "ومصدره", "مصادر",
     "يوم", "ايام", "أيام", "اسبوع", "أسبوع", "شهر", "خلال", "عبر",
+    "يومين", "اليومين", "يومان",
     "فرق", "فرّق", "تفرقة", "بين", "مشروع", "مشروعات", "مشاريع",
     "هل", "غطت", "تغطية", "تغطيه", "صحف", "صحيفة", "صحيفه", "جرائد", "جريدة", "جريده", "ادمج", "دمج", "اوجه", "أوجه",
     "اختلاف", "الاختلاف", "فروق", "قرار", "قرارات", "وقرار", "وقرارات", "قانون", "قوانين", "وقانون", "وقوانين",
@@ -1379,6 +1725,10 @@ def hybrid_retrieve(
         and re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف|ب|ل)", "", t).strip() not in loc_tokens
         and len(t) > 1
     }
+    specific_tokens = {
+        re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف|ب|ل)", "", _normalize_arabic_for_match(token)).strip()
+        for token in specific_tokens
+    } - {"يومين", "اليومين", "يومان", "خلال", "اخر", "آخر"}
     # Exclude ONLY broad category names (not specific entities/commodities like "الذهب" or "الزمالك")
     # so broad queries ("أخبار عن الصحة؟") return all category articles while entity queries stay strictly focused.
     if detected_cat:
@@ -1494,29 +1844,29 @@ def hybrid_retrieve(
                     ]
 
     q_vec: list[float] = []
-    # Avoid VRAM thrashing: if query already has strong lexical or entity/topic filters, skip Ollama embedding
-    # This keeps the generative LLM permanently resident in GPU VRAM with zero model-swapping latency!
-    if not (q_tokens or topic_stem or detected_gov or detected_cat):
-        try:
-            q_vecs = embed_texts_ollama([question])
-            q_vec = q_vecs[0] if q_vecs else []
-        except Exception:
-            q_vec = []
+    # Always compute a query vector: lexical/entity matches help candidate generation,
+    # but must not silently disable semantic retrieval for ordinary questions.
+    try:
+        q_vecs = embed_texts_ollama([question])
+        q_vec = q_vecs[0] if q_vecs else []
+    except Exception as exc:
+        logger.warning("Query embedding failed; using lexical retrieval only: %s", exc)
+        q_vec = []
 
     def _build_where_sql(include_date: bool = True, include_gov: bool = True) -> tuple[str, list[Any]]:
-        c_list = ["ac.source_name NOT LIKE %s"]
-        p_list: list[Any] = ["%(فيسبوك)%"]
+        c_list = [
+            "ac.source_name NOT LIKE %s",
+            "aa.canonical_url NOT ILIKE %s",
+            "aa.canonical_url NOT ILIKE %s",
+            "ac.source_name NOT ILIKE %s",
+            "ac.source_name NOT ILIKE %s",
+        ]
+        p_list: list[Any] = ["%(فيسبوك)%", "%reddit.com/%", "%news.google.com/%", "%ريديت%", "%جوجل نيوز%"]
         if include_gov and detected_gov:
             c_list.append("ac.governorate = %s")
             p_list.append(detected_gov)
-        if subject_stems:
-            stem_ors = " OR ".join([
-                "(translate(ac.chunk_text, 'أإآةى', 'اااهي') ILIKE %s OR translate(aa.title, 'أإآةى', 'اااهي') ILIKE %s)"
-                for _ in subject_stems
-            ])
-            c_list.append(f"({stem_ors})")
-            for s in subject_stems:
-                p_list.extend([f"%{s}%", f"%{s}%"])
+        # Subject words are ranking signals, not hard SQL predicates. A hard
+        # predicate discards semantic matches such as "غلاء" vs "ارتفاع الأسعار".
         if any(p in norm_q for p in ("في محافظه واحده", "في محافظة واحدة", "في محافظة واحده", "في محافظه واحدة")) or any(w in norm_q for w in ("مشكله خدميه", "مشكلة خدمية", "خدميه", "خدمية", "خدمات", "مرافق")):
             c_list.append("ac.governorate IS NOT NULL")
             c_list.append("ac.category NOT IN ('تكنولوجيا', 'فن', 'رياضة')")
@@ -1608,12 +1958,9 @@ def hybrid_retrieve(
             )
             rows = cur.fetchall()
 
-    # Strict Subject Integrity: If the query specified a specific subject (e.g. water, roads, kofta) and 0 chunks match,
-    # DO NOT relax into unrelated articles (drugs, space weapons, accidents, etc.)
-    if not rows and subject_stems:
-        return []
-
-    # Filter Relaxation: If strict pre-filters returned 0 chunks, relax progressively (Strict max 2 bounded steps)
+    # Filter relaxation is bounded; subject relevance is checked after dense and lexical ranking
+    # so a paraphrase can survive without letting unrelated candidates through the final gate.
+    # If strict date/geography pre-filters return no rows, relax progressively (max 2 steps).
     relaxation_type: str | None = None
     if not rows and target_date:
         relaxation_type = "date_relaxed"
@@ -1648,25 +1995,31 @@ def hybrid_retrieve(
                 )
                 rows = cur.fetchall()
 
-    # Bounded termination: If still no rows, try On-Demand Live YouTube Search when user explicitly asked for videos
+    # The caller runs one bounded live-evidence fallback after normal archive retrieval fails.
     if not rows:
-        if requested_platform == "youtube":
-            try:
-                from src.youtube_collector import search_youtube_on_demand
-
-                live_vids = search_youtube_on_demand(question, limit=min(3, top_k))
-                if live_vids:
-                    return live_vids
-            except Exception as yt_err:
-                logger.warning("On-demand live YouTube search error: %s", yt_err)
         return []
+
+    # Cache tokenization inside this request: each chunk is used in lexical and
+    # precision-ranking channels, while article title/summary repeat per chunk.
+    chunk_tokens_by_id: dict[int, set[str]] = {}
+    title_tokens_by_article: dict[int, set[str]] = {}
+    summary_tokens_by_article: dict[int, set[str]] = {}
+    for row in rows:
+        chunk_id = int(row["chunk_id"])
+        article_id = int(row["article_id"])
+        chunk_tokens_by_id[chunk_id] = _tokenize_for_grounding(row["chunk_text"])
+        if article_id not in title_tokens_by_article:
+            title_tokens_by_article[article_id] = _tokenize_for_grounding(row["title"])
+            summary_tokens_by_article[article_id] = _tokenize_for_grounding(row.get("summary_generated") or "")
 
     # Multi-Channel Retrieval & Reciprocal Rank Fusion (RRF with k=60)
     # Channel 1: Dense Vector Similarity
     scored_vec = []
+    vector_similarity_by_chunk: dict[int, float] = {}
     for r in rows:
         emb = r.get("embedding")
         sim = _dot_similarity(q_vec, emb) if (q_vec and emb) else 0.0
+        vector_similarity_by_chunk[r["chunk_id"]] = sim
         scored_vec.append((r["chunk_id"], sim))
     scored_vec.sort(key=lambda x: x[1], reverse=True)
     rank_vec = {cid: idx for idx, (cid, _) in enumerate(scored_vec, start=1)}
@@ -1674,7 +2027,7 @@ def hybrid_retrieve(
     # Channel 2: Lexical Token Overlap
     scored_lex = []
     for r in rows:
-        c_toks = _tokenize_for_grounding(r["chunk_text"])
+        c_toks = chunk_tokens_by_id[r["chunk_id"]]
         overlap = (len(q_tokens & c_toks) / max(1, len(q_tokens))) if q_tokens else 0.0
         scored_lex.append((r["chunk_id"], overlap))
     scored_lex.sort(key=lambda x: x[1], reverse=True)
@@ -1702,9 +2055,9 @@ def hybrid_retrieve(
     for r in rows:
         cid = r["chunk_id"]
         rrf = (
-            (1.0 / (k_rrf + rank_vec.get(cid, 999)))
-            + (1.0 / (k_rrf + rank_lex.get(cid, 999)))
-            + (1.0 / (k_rrf + rank_meta.get(cid, 999)))
+            VECTOR_WEIGHT * (1.0 / (k_rrf + rank_vec.get(cid, 999)))
+            + LEXICAL_WEIGHT * (1.0 / (k_rrf + rank_lex.get(cid, 999)))
+            + 0.10 * (1.0 / (k_rrf + rank_meta.get(cid, 999)))
         )
         rrf_by_chunk[cid] = rrf
 
@@ -1714,11 +2067,11 @@ def hybrid_retrieve(
         cid = r["chunk_id"]
         aid = int(r["article_id"])
         base_rrf = rrf_by_chunk.get(cid, 0.0)
-        t_tokens = _tokenize_for_grounding(r["title"])
+        t_tokens = title_tokens_by_article[aid]
         title_align = (len(q_tokens & t_tokens) / max(1, len(q_tokens))) if q_tokens else 0.0
-        s_tokens = _tokenize_for_grounding(r.get("summary_generated") or "")
+        s_tokens = summary_tokens_by_article[aid]
         summary_align = (len(q_tokens & s_tokens) / max(1, len(q_tokens))) if q_tokens else 0.0
-        c_tokens = _tokenize_for_grounding(r["chunk_text"])
+        c_tokens = chunk_tokens_by_id[cid]
         chunk_align = (len(q_tokens & c_tokens) / max(1, len(q_tokens))) if q_tokens else 0.0
 
         norm_title = _normalize_arabic_for_match(r["title"])
@@ -1752,9 +2105,7 @@ def hybrid_retrieve(
             title_norm = _normalize_arabic_for_match(r["title"])
             subject_matched = any(s in c_text_norm or s in title_norm for s in subject_stems)
             if subject_matched:
-                combined_score += 100.0
-            else:
-                combined_score -= 100.0
+                combined_score += 0.50
 
         if aid not in scored_by_article:
             scored_by_article[aid] = {
@@ -1768,12 +2119,17 @@ def hybrid_retrieve(
                 "published_at": str(r["published_at"] or "")[:16],
                 "canonical_url": r["canonical_url"],
                 "score": combined_score,
+                "semantic_similarity": vector_similarity_by_chunk.get(cid, 0.0),
+                "subject_lexical_match": bool(subject_stems and subject_matched),
                 "chunks": [r["chunk_text"]],
                 "relaxation_type": relaxation_type,
             }
         else:
             existing = scored_by_article[aid]
-            existing["score"] = max(existing["score"], combined_score)
+            if combined_score > existing["score"]:
+                existing["score"] = combined_score
+                existing["semantic_similarity"] = vector_similarity_by_chunk.get(cid, 0.0)
+                existing["subject_lexical_match"] = bool(subject_stems and subject_matched)
             if r["chunk_text"] not in existing["chunks"]:
                 existing["chunks"].append(r["chunk_text"])
 
@@ -1859,16 +2215,9 @@ def hybrid_retrieve(
 
     ranked = sorted(scored_by_article.values(), key=lambda x: x["score"], reverse=True)
     if subject_stems:
-        matched_articles = [r for r in ranked if r["score"] > 0]
-        if not matched_articles and requested_platform == "youtube":
-            try:
-                from src.youtube_collector import search_youtube_on_demand
-
-                live_vids = search_youtube_on_demand(question, limit=min(3, top_k))
-                if live_vids:
-                    return live_vids
-            except Exception as yt_err:
-                logger.warning("On-demand live YouTube search error: %s", yt_err)
+        # Exact lexical evidence or a meaningful dense score may establish relevance.
+        # Keep this threshold conservative; generation still has its own grounding guard.
+        matched_articles = [r for r in ranked if r.get("subject_lexical_match") or r.get("semantic_similarity", 0.0) >= 0.42]
         return _diversify_candidates(matched_articles)
     return _diversify_candidates(ranked)
 
@@ -1923,13 +2272,32 @@ def _execute_answer_question_with_rag(
     days: int | None = None,
     top_k: int = 5,
     history: list[dict[str, str]] | None = None,
+    discovery_approved: bool = False,
     stream_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Internal core engine: Two-stage routing, strict candidate filtering, precision re-ranking, and grounded generation."""
     from src.query_router import route_query
 
+    effective_question = question
+    inherited_target_date: str | None = None
+    normalized_question = _normalize_arabic_for_match(question)
+    is_count_correction = (
+        any(marker in normalized_question for marker in ("اقصد", "قصدي", "اعني", "مش سعر", "مش الاسعار"))
+        and any(marker in normalized_question for marker in ("عدد", "اخبار", "خبر"))
+    )
+    if is_count_correction and history:
+        previous_user_question = next(
+            (str(turn.get("content", "")) for turn in reversed(history) if turn.get("role") == "user" and turn.get("content")),
+            "",
+        )
+        if previous_user_question:
+            previous_topic, _ = _detect_topic_stem(_normalize_arabic_for_match(previous_user_question))
+            inherited_target_date = _extract_target_date_from_question(_normalize_arabic_for_match(previous_user_question))
+            if previous_topic:
+                effective_question = f"عدد الأخبار المتعلقة بـ {previous_topic}"
+
     # Step 1: Fast deterministic Stage-1 Query Router (avoids redundant 2nd LLM call & wrong category guesses)
-    routed = route_query(question, history=history, allow_llm_fallback=False)
+    routed = route_query(effective_question, history=history, allow_llm_fallback=True)
 
     # 1. Chitchat & Conversational fillers (e.g. "عاوز", "أهلاً", "شكراً", "من أنت")
     if routed.intent == "chitchat":
@@ -1940,29 +2308,102 @@ def _execute_answer_question_with_rag(
             "chunks_used": 0,
         }
 
-    core_question = re.split(r"(?:وبعد\s*(?:الرد|ذلك)?|ثم)\s*(?:اسال|اسأل|اطرح):?", question)[0].strip()
-    follow_up_match = re.search(r"(?:وبعد\s*(?:الرد|ذلك)?|ثم)\s*(?:اسال|اسأل|اطرح):?\s*([^\n\r]+)", question)
+    core_question = re.split(r"(?:وبعد\s*(?:الرد|ذلك)?|ثم)\s*(?:اسال|اسأل|اطرح):?", effective_question)[0].strip()
+    follow_up_match = re.search(r"(?:وبعد\s*(?:الرد|ذلك)?|ثم)\s*(?:اسال|اسأل|اطرح):?\s*([^\n\r]+)", effective_question)
     follow_up_q = follow_up_match.group(1).strip() if follow_up_match else None
 
     norm_q = _normalize_arabic_for_match(core_question)
+    norm_q = re.sub(r"\b(خلال)(?:\s+خلال)+\b", r"\1", norm_q)
     detected_govs = _detect_all_governorates_from_text(norm_q)
+    mentioned_cities = _detect_city_mentions(norm_q)
+    comparative_city_pair = (
+        mentioned_cities[:2]
+        if len(mentioned_cities) >= 2 and any(marker in norm_q for marker in ("قارن", "مقارنه", "مقارنة"))
+        else []
+    )
     routed_gov = routed.governorate if (routed.governorate in EGYPT_GOVERNORATES) else None
     detected_gov = governorate or routed_gov or (detected_govs[0] if detected_govs else None)
     if detected_gov and detected_gov not in EGYPT_GOVERNORATES:
         detected_gov = None
     detected_cat = category or routed.category or _detect_category_from_text(norm_q)
-    target_date = _extract_target_date_from_question(norm_q) or routed.target_date
+    target_date = inherited_target_date or _extract_target_date_from_question(norm_q) or routed.target_date
+    requested_days = days or routed.timeframe_days
+    question_contract = detect_question_contract(core_question)
+    if (
+        question_contract
+        and not target_date
+        and not requested_days
+        and not re.search(r"\b20\d{2}\b", norm_q)
+    ):
+        # Current prices and forecasts must come from today's publication by default.
+        target_date = datetime.now(CAIRO_TZ).date().isoformat()
     topic_label = routed.topic
     topic_stem = routed.topic_stem
     if not topic_stem and not topic_label:
         topic_label, topic_stem = _detect_topic_stem(norm_q)
 
+    retrieval_target_date = target_date
+    retrieval_days = requested_days
+    if question_contract == "weather_forecast":
+        # A forecast target (today/tomorrow) is not the article's publication date.
+        # For a past date, use the archive date; for current/future forecasts,
+        # search recent publications and assess the forecast period separately.
+        forecast_day = date.fromisoformat(target_date) if target_date else datetime.now(CAIRO_TZ).date()
+        if forecast_day < datetime.now(CAIRO_TZ).date():
+            retrieval_target_date = target_date
+            retrieval_days = None
+        else:
+            retrieval_target_date = None
+            retrieval_days = max(2, int(requested_days or 0))
+
     is_stats_q = (routed.intent == "count_stats") or _is_count_or_stats_question(norm_q)
     effective_k = _extract_requested_item_count(norm_q, default_k=top_k) if not is_stats_q else top_k
 
+    date_pair = _extract_two_day_comparison(core_question) if is_stats_q else None
+    if date_pair:
+        return {
+            "answer": _build_date_comparison_stats(*date_pair),
+            "sources": [],
+            "cited_indices": [],
+            "chunks_used": 0,
+        }
+
     # 2. High-Impact & Trend News (only when NO specific governorate or category is requested)
     if routed.intent == "high_impact" and not detected_gov and not detected_cat:
-        return _fetch_high_impact_highlights(target_date=target_date, limit=effective_k)
+        highlights = _fetch_high_impact_highlights(target_date=target_date, limit=effective_k)
+        candidates = [
+            {
+                "article_id": source.get("article_id"),
+                "title": source.get("title"),
+                "summary_generated": source.get("supporting_quote"),
+                "source_name": source.get("source_name"),
+                "published_at": source.get("published_at"),
+                "canonical_url": source.get("canonical_url"),
+                "governorate": source.get("governorate"),
+            }
+            for source in highlights.get("sources", [])
+        ]
+        assessment = assess_evidence(
+            question,
+            candidates,
+            target_date=target_date,
+            today=datetime.now(CAIRO_TZ).date(),
+        )
+        accepted_ids = {item.get("article_id") for item in assessment["accepted_items"]}
+        highlights["sources"] = [
+            source for source in highlights.get("sources", [])
+            if source.get("article_id") in accepted_ids
+        ]
+        highlights["cited_indices"] = list(range(1, len(highlights["sources"]) + 1))
+        highlights["chunks_used"] = len(highlights["sources"])
+        highlights["answer"] = "<br/><br/>".join(
+            f"• <strong>[{idx}] {item.get('source_name') or 'المصدر'}:</strong> {item.get('supporting_quote') or item.get('title')}"
+            for idx, item in enumerate(highlights["sources"], start=1)
+        ) or "لا توجد تنبيهات عالية الأثر اجتازت فحص جودة الدليل حاليًا."
+        highlights["evidence_assessment"] = {
+            key: value for key, value in assessment.items() if key != "accepted_items"
+        }
+        return highlights
 
     # 3. Comparison count question between two governorates
     if routed.intent == "comparison" and len(routed.govs_comparison) >= 2:
@@ -2018,6 +2459,14 @@ def _execute_answer_question_with_rag(
         and re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف|ب|ل)", "", t).strip() not in loc_tokens
         and len(t) > 1
     }
+    specific_tokens = {
+        re.sub(r"^(?:و?ال|و?لل|و?بال|و?فال|و?كال|و|ف|ب|ل)", "", _normalize_arabic_for_match(token)).strip()
+        for token in specific_tokens
+    } - {
+        "يومين", "اليومين", "يومان", "خلال", "اخر", "اكثر", "اكبر", "نفسه", "نفسها",
+        "حادث", "حادثه", "حوادث", "طريق", "الطريق", "صحف", "مصادر", "مصدر",
+        "خبر", "اخبار", "تغطية", "تغطيه", "ادمج", "دمج", "الواقعه", "واقعه",
+    }
 
     # If query is a short follow-up without substantive content tokens (e.g. "طب وانبارح؟", "وإمبارح؟", "وفي طنطا؟"),
     # construct the retrieval question from the carried-over context — while preserving explicit platform words!
@@ -2043,7 +2492,19 @@ def _execute_answer_question_with_rag(
 
     # 6. Comparative narrative between two governorates vs standard retrieval
     is_comparative = "قارن" in norm_q and len(detected_govs) >= 2
-    if is_comparative:
+    if comparative_city_pair:
+        retrieved = []
+        for city_name, city_governorate in comparative_city_pair:
+            city_hits = hybrid_retrieve(
+                question=f"{search_q} {city_name}",
+                governorate=city_governorate,
+                category=detected_cat,
+                days=retrieval_days,
+                top_k=max(5, effective_k),
+                target_date=retrieval_target_date,
+            )
+            retrieved.extend(item for item in city_hits if _item_mentions_city(item, city_name))
+    elif is_comparative:
         ret_a = hybrid_retrieve(question=question, governorate=detected_govs[0], top_k=2)
         ret_b = hybrid_retrieve(question=question, governorate=detected_govs[1], top_k=2)
         retrieved = ret_a + ret_b
@@ -2053,9 +2514,9 @@ def _execute_answer_question_with_rag(
             question=search_q,
             governorate=detected_gov,
             category=detected_cat,
-            days=days or routed.timeframe_days,
+            days=retrieval_days,
             top_k=top_k_req,
-            target_date=target_date,
+            target_date=retrieval_target_date,
         )
 
     # If the user specifically asks for news in one single governorate ("في محافظة واحدة"):
@@ -2099,59 +2560,215 @@ def _execute_answer_question_with_rag(
         # Filter candidate pool so only articles genuinely mentioning the primary subject are presented
         valid_retrieved = [
             item for item in retrieved
-            if (detected_cat and item.get("category") == detected_cat and not remaining_tokens)
-            or any(
-                _stem_matches(s, _normalize_arabic_for_match(item["title"]))
-                or _stem_matches(s, _normalize_arabic_for_match(item.get("summary_generated") or ""))
-                for s in primary_stems
+            if (
+                (detected_cat and item.get("category") == detected_cat and not remaining_tokens)
+                or any(
+                    _stem_matches(s, _normalize_arabic_for_match(item["title"]))
+                    or _stem_matches(s, _normalize_arabic_for_match(item.get("summary_generated") or ""))
+                    for s in primary_stems
+                )
+                or item.get("semantic_similarity", 0.0) >= 0.42
             )
         ]
 
         if not valid_retrieved:
-            _yt_q_words = {"فيديوهات", "الفيديوهات", "فيديو", "الفيديو", "فديوهات", "الفديوهات", "فديو", "الفديو", "شورتس", "الشورتس", "شورت", "الشورت", "مقاطع", "المقاطع", "مقطع", "يوتيوب", "اليوتيوب"}
-            if set(re.sub(r"[؟?!.،,:;]+", " ", norm_q).split()) & _yt_q_words:
-                try:
-                    from src.youtube_collector import search_youtube_on_demand
+            retrieved = []
+        else:
+            retrieved = valid_retrieved
 
-                    live_vids = search_youtube_on_demand(question, limit=3)
-                    if live_vids:
-                        valid_retrieved = live_vids
-                except Exception as yt_err:
-                    logger.warning("On-demand YouTube fallback error: %s", yt_err)
-        if not valid_retrieved:
-            sub_display = " ".join(specific_tokens)
+    live_discovery_attempted = bool(retrieved and retrieved[0].get("relaxation_type") == "youtube_live_search")
+    if not retrieved and discovery_approved:
+        retrieved = _discover_additional_evidence(
+            question,
+            limit=min(6, effective_k + 1),
+            target_date=retrieval_target_date,
+            days=retrieval_days,
+            parse_question_date=question_contract != "weather_forecast",
+        )
+        live_discovery_attempted = True
+
+    today_cairo = datetime.now(CAIRO_TZ).date()
+    evidence_result = assess_evidence(
+        question,
+        retrieved,
+        focus_terms=set(specific_tokens),
+        governorate=None if comparative_city_pair else detected_gov,
+        city=None if comparative_city_pair else getattr(routed, "city", None),
+        target_date=target_date,
+        days=requested_days,
+        today=today_cairo,
+    )
+    if comparative_city_pair:
+        accepted_for_city_pair = evidence_result["accepted_items"]
+        city_coverage = {
+            city_name: any(_item_mentions_city(item, city_name) for item in accepted_for_city_pair)
+            for city_name, _ in comparative_city_pair
+        }
+        evidence_result["required_cities"] = [city_name for city_name, _ in comparative_city_pair]
+        evidence_result["city_coverage"] = city_coverage
+        if not all(city_coverage.values()):
+            evidence_result["sufficient"] = False
+            evidence_result["reason"] = "comparison_city_not_covered"
+    candidate_pool = list(retrieved)
+    retrieved = evidence_result["accepted_items"]
+
+    # Expanded publisher and trusted-video discovery is opt-in.
+    if not evidence_result["sufficient"] and discovery_approved and not live_discovery_attempted:
+        live_candidates = _discover_additional_evidence(
+            question,
+            limit=min(6, effective_k + 1),
+            target_date=retrieval_target_date,
+            days=retrieval_days,
+            parse_question_date=question_contract != "weather_forecast",
+        )
+        live_discovery_attempted = True
+        archive_candidates = list(candidate_pool)
+        known_urls = {item.get("canonical_url") for item in archive_candidates}
+        combined_candidates = archive_candidates + [
+            item for item in live_candidates if item.get("canonical_url") not in known_urls
+        ]
+        candidate_pool = combined_candidates
+        evidence_result = assess_evidence(
+            question,
+            combined_candidates,
+            focus_terms=set(specific_tokens),
+            governorate=None if comparative_city_pair else detected_gov,
+            city=None if comparative_city_pair else getattr(routed, "city", None),
+            target_date=target_date,
+            days=requested_days,
+            today=today_cairo,
+        )
+        if comparative_city_pair:
+            accepted_for_city_pair = evidence_result["accepted_items"]
+            city_coverage = {
+                city_name: any(_item_mentions_city(item, city_name) for item in accepted_for_city_pair)
+                for city_name, _ in comparative_city_pair
+            }
+            evidence_result["required_cities"] = [city_name for city_name, _ in comparative_city_pair]
+            evidence_result["city_coverage"] = city_coverage
+            if not all(city_coverage.values()):
+                evidence_result["sufficient"] = False
+                evidence_result["reason"] = "comparison_city_not_covered"
+        retrieved = evidence_result["accepted_items"]
+
+    if not evidence_result["sufficient"]:
+        if not discovery_approved:
             return {
-                "answer": f"عذرًا، لم تتضمن الأخبار والتقارير المرصودة مؤخرًا أي بيانات أو تفاصيل حول «{sub_display}». يمكنك الاستفسار عن موضوعات أخرى أو أسعار السلع التموينية الأساسية والعملات المتوفرة.",
+                "answer": "ما لقيتش أدلة كافية في أرشيف المنصة للإجابة بثقة. تحب أوسّع البحث في مواقع الصحف المهيأة وقنوات تليجرام العامة ويوتيوب، وأتحقق من نصوص النتائج قبل الإجابة؟",
                 "sources": [],
                 "cited_indices": [],
                 "chunks_used": 0,
+                "needs_discovery_approval": True,
+                "evidence_assessment": {k: v for k, v in evidence_result.items() if k != "accepted_items"},
             }
-        retrieved = valid_retrieved
 
-    if not retrieved:
-        _yt_q_words = {"فيديوهات", "الفيديوهات", "فيديو", "الفيديو", "فديوهات", "الفديوهات", "فديو", "الفديو", "شورتس", "الشورتس", "شورت", "الشورت", "مقاطع", "المقاطع", "مقطع", "يوتيوب", "اليوتيوب"}
-        if set(re.sub(r"[؟?!.،,:;]+", " ", norm_q).split()) & _yt_q_words:
-            try:
-                from src.youtube_collector import search_youtube_on_demand
-
-                live_vids = search_youtube_on_demand(question, limit=3)
-                if live_vids:
-                    retrieved = live_vids
-            except Exception as yt_err:
-                logger.warning("On-demand YouTube fallback error: %s", yt_err)
-
-    if not retrieved:
+        related_candidates = sorted(
+            [
+                item for item in candidate_pool
+                if (
+                    not any("named_entity_not_found" in report.get("reasons", [])
+                            for report in evidence_result.get("items", [])
+                            if str(report.get("article_id")) == str(item.get("article_id")))
+                    and (
+                        bool(evidence_result.get("requested_entity_terms"))
+                        or any(
+                            report.get("lexical_coverage", 0.0) >= 0.20
+                            or report.get("semantic_similarity", 0.0) >= 0.45
+                            for report in evidence_result.get("items", [])
+                            if str(report.get("article_id")) == str(item.get("article_id"))
+                        )
+                    )
+                )
+            ],
+            key=lambda item: float(item.get("semantic_similarity") or item.get("score") or item.get("lexical_similarity") or 0.0),
+            reverse=True,
+        )[:3]
+        related_sources = [
+            {
+                "ref_index": idx,
+                "cited_in_answer": False,
+                "article_id": item.get("article_id"),
+                "title": item.get("title") or "",
+                "source_name": item.get("source_name") or "مصدر",
+                "category": item.get("category"),
+                "tone": item.get("tone") or "غير محدد",
+                "governorate": item.get("governorate"),
+                "published_at": item.get("published_at"),
+                "supporting_quote": _extract_verbatim_supporting_quote(item, set(specific_tokens)),
+                "canonical_url": item.get("canonical_url"),
+                "score": round(float(item.get("semantic_similarity") or item.get("score") or 0.0), 3),
+                "related_only": True,
+            }
+            for idx, item in enumerate(related_candidates, start=1)
+            if item.get("canonical_url")
+        ]
         date_msg = f" بتاريخ <strong>{target_date}</strong>" if target_date else ""
-        sub_display = " ".join(specific_tokens) if specific_tokens else (routed.city or topic_label or detected_cat or "الأخبار المطلوبة")
+        requested_entity_terms = evidence_result.get("requested_entity_terms") or []
+        if requested_entity_terms:
+            sub_display = " ".join(requested_entity_terms)
+        elif "حادث" in norm_q or "تصادم" in norm_q:
+            sub_display = "الحادث نفسه"
+        else:
+            sub_display = topic_label or (" ".join(sorted(specific_tokens)) if specific_tokens else (routed.city or detected_cat or "الأخبار المطلوبة"))
         gov_note = f" في محافظة <strong>{detected_gov}</strong>" if detected_gov else ""
+        contract = evidence_result.get("contract")
+        if contract in {"gold_price", "fuel_price", "commodity_price"}:
+            abstention = f"عذرًا، لا أستطيع تأكيد السعر المطلوب{date_msg} لأنني لم أجد مصدرًا مرصودًا يذكر السلعة والسعر معًا بتاريخ مناسب."
+        elif contract == "weather_forecast":
+            abstention = f"عذرًا، لا أجد توقعًا جويًا موثقًا{date_msg}{gov_note} صادرًا عن هيئة الأرصاد في الأخبار المرصودة."
+        elif comparative_city_pair:
+            city_names = " و".join(city_name for city_name, _ in comparative_city_pair)
+            abstention = f"عذرًا، لم أجد تغطية موثقة وكافية عن «{sub_display}» في المدينتين {city_names} خلال الفترة المطلوبة، لذلك لا أستطيع تقديم مقارنة دقيقة."
+        elif evidence_result.get("reason") == "same_event_not_confirmed" or re.search(r"ادمج.*(?:حادث|واقعه)|نفس الحادث", norm_q):
+            abstention = f"عذرًا، لا أستطيع تأكيد أن العدد المطلوب من الصحف غطّى {sub_display} نفسه في محافظة {detected_gov or 'قنا'}؛ الأدلة المتاحة لا تكفي لربط التغطيات بالواقعة ذاتها."
+        else:
+            abstention = f"عذرًا، لم أجد أدلة كافية{date_msg}{gov_note} للإجابة عن «{sub_display}»."
+        if related_sources:
+            abstention += "<br/><br/><strong>أقرب النتائج التي وجدتها (قد لا تجيب عن السؤال مباشرة):</strong>"
         return {
-            "answer": f"عذرًا، لم أجد أخبارًا أو بيانات رسمية مسجلة{date_msg}{gov_note} بشأن «{sub_display}». يمكنك تجربة تاريخ آخر أو توسيع نطاق البحث.",
-            "sources": [],
+            "answer": abstention,
+            "sources": related_sources,
             "cited_indices": [],
             "chunks_used": 0,
+            "related_results_only": bool(related_sources),
+            "evidence_assessment": {k: v for k, v in evidence_result.items() if k != "accepted_items"},
         }
 
     q_tokens = _extract_query_tokens(question)
+
+    contract = evidence_result.get("contract")
+    if contract:
+        contract_answer = build_contract_answer(retrieved, contract, effective_k)
+        if contract_answer:
+            if retrieved[0].get("relaxation_type") == "youtube_live_search":
+                contract_answer = "ℹ️ <em>لم أجد دليلًا كافيًا في أرشيف الأخبار؛ هذه خلاصة مباشرة من تفريغ فيديو لقناة إخبارية، وليست تحققًا مستقلًا من المعلومة.</em><br/><br/>" + contract_answer
+            contract_sources = [
+                {
+                    "ref_index": idx,
+                    "cited_in_answer": True,
+                    "article_id": item.get("article_id"),
+                    "title": item.get("title"),
+                    "source_name": item.get("source_name"),
+                    "category": item.get("category"),
+                    "tone": item.get("tone") or "خبري موضوعي",
+                    "governorate": item.get("governorate"),
+                    "published_at": item.get("published_at"),
+                    "supporting_quote": item.get("contract_excerpt"),
+                    "canonical_url": item.get("canonical_url"),
+                    "source_type": item.get("source_type") or ("youtube" if item.get("relaxation_type") == "youtube_live_search" else "newspaper"),
+                    "source_id": item.get("source_id"),
+                    "evidence_type": item.get("evidence_type"),
+                    "score": round(float(item.get("score") or 0.0), 3),
+                }
+                for idx, item in enumerate(retrieved[:effective_k], start=1)
+            ]
+            return {
+                "answer": contract_answer,
+                "sources": contract_sources,
+                "cited_indices": list(range(1, len(contract_sources) + 1)),
+                "chunks_used": len(contract_sources),
+                "evidence_assessment": {k: v for k, v in evidence_result.items() if k != "accepted_items"},
+            }
 
     # For count / statistics queries, return exact deterministic PostgreSQL counts directly (no 3B counting error)
     if is_stats_q:
@@ -2197,7 +2814,7 @@ def _execute_answer_question_with_rag(
         loc_str = f" عن {detected_gov}" if detected_gov else ""
         disclaimer = f"ℹ️ <em>لم تتوفر أخبار محلية خاصة{loc_str}، وإليك أحدث التغطيات المرصودة عامة:</em><br/><br/>"
     elif relaxation_type == "youtube_live_search":
-        disclaimer = "🎬 <em>نتائج مباشرة من يوتيوب:</em><br/><br/>"
+        disclaimer = "ℹ️ <em>لم أجد تغطية كافية في أرشيف الأخبار؛ بحثت مباشرةً في قنوات إخبارية مصرية، واعتمدت فقط على الفيديوهات التي توفر نصًا للتفريغ. المعلومات التالية منسوبة إلى القناة أو المتحدث:</em><br/><br/>"
 
     # Fast path for general top news queries (returns instant verified facts in < 0.2s without LLM latency):
     is_general_top = _is_general_top_news_question(q_tokens, detected_gov, detected_cat, topic_stem, norm_q)
@@ -2228,6 +2845,9 @@ def _execute_answer_question_with_rag(
                 "published_at": r.get("published_at"),
                 "supporting_quote": (r.get("summary_generated") or r["title"])[:200],
                 "canonical_url": r["canonical_url"],
+                "source_type": r.get("source_type") or ("youtube" if r.get("relaxation_type") == "youtube_live_search" else "newspaper"),
+                "source_id": r.get("source_id"),
+                "evidence_type": r.get("evidence_type"),
                 "score": round(r["score"], 3),
             }
             for idx, r in enumerate(retrieved[:effective_k], start=1)
@@ -2237,12 +2857,15 @@ def _execute_answer_question_with_rag(
             "sources": sources,
             "cited_indices": cited_indices,
             "chunks_used": len(sources),
+            "evidence_assessment": {k: v for k, v in evidence_result.items() if k != "accepted_items"},
         }
 
     context_blocks = []
     for idx, item in enumerate(retrieved, start=1):
-        merged_chunks = "\n".join([c[:280] for c in item["chunks"]])
-        header = f"--- خبر [{idx}] | {item.get('source_name', '')} | {item.get('governorate') or ''} ---"
+        merged_chunks = "\n".join([c[:1200] for c in item["chunks"]])
+        evidence_kind = "فيديو يوتيوب" if item.get("source_type") == "youtube" or item.get("relaxation_type") == "youtube_live_search" else "خبر صحفي"
+        date_label = f" | تاريخ النشر: {item.get('published_at')}" if item.get("published_at") else ""
+        header = f"--- {evidence_kind} [{idx}] | {item.get('source_name', '')} | {item.get('governorate') or ''}{date_label} ---"
         context_blocks.append(f"{header}\n{merged_chunks}")
     context_str = "\n\n".join(context_blocks)
 
@@ -2256,7 +2879,7 @@ def _execute_answer_question_with_rag(
         task_instruction = (
             f"سؤال المستخدم: {question}\n"
             f"أجب باللغة العربية الفصحى بدقة والتزام تام بالأخبار أعلاه فقط؛ لخّص أهم 3 إلى 5 أخبار ذات صلة في نقاط موجزة، "
-            f"مع وضع رقم المرجع [1]، [2]، [3]... واسم المصدر أمام كل نقطة:"
+            f"مع وضع رقم المرجع [1]، [2]، [3]... واسم الصحيفة أو القناة أمام كل نقطة. إذا كان الدليل فيديو، انسب الكلام إلى القناة أو المتحدث ولا تقدمه كحقيقة مستقلة:"
         )
 
     user_prompt = f"<context>\n{context_str}\n</context>\n\n{task_instruction}"
@@ -2368,6 +2991,7 @@ def _execute_answer_question_with_rag(
             ],
             "cited_indices": list(range(1, len(retrieved[:effective_k]) + 1)),
             "chunks_used": len(retrieved[:effective_k]),
+            "evidence_assessment": {k: v for k, v in evidence_result.items() if k != "accepted_items"},
         }
 
     # Pre-Response Integrity Guardrail:
@@ -2447,6 +3071,7 @@ def _execute_answer_question_with_rag(
             "sources": [],
             "cited_indices": [],
             "chunks_used": 0,
+            "evidence_assessment": {k: v for k, v in evidence_result.items() if k != "accepted_items"},
         }
 
     # 1. Clean redundant boilerplate phrases (e.g. 'الخبر الأول يتحدث عن' or 'خبر رقم 1')
@@ -2491,6 +3116,9 @@ def _execute_answer_question_with_rag(
             "published_at": r.get("published_at"),
             "supporting_quote": _extract_verbatim_supporting_quote(r, q_tokens),
             "canonical_url": r["canonical_url"],
+            "source_type": r.get("source_type") or ("youtube" if r.get("relaxation_type") == "youtube_live_search" else "newspaper"),
+            "source_id": r.get("source_id"),
+            "evidence_type": r.get("evidence_type"),
             "score": round(r["score"], 3),
         }
         for idx, r in enumerate(retrieved, start=1)
@@ -2505,6 +3133,7 @@ def _execute_answer_question_with_rag(
         "sources": filtered_sources,
         "cited_indices": cited_indices,
         "chunks_used": len(retrieved),
+        "evidence_assessment": {k: v for k, v in evidence_result.items() if k != "accepted_items"},
     }
 
 
@@ -2515,9 +3144,10 @@ def answer_question_with_rag(
     days: int | None = None,
     top_k: int = 5,
     history: list[dict[str, str]] | None = None,
+    discovery_approved: bool = False,
 ) -> dict[str, Any]:
     """Run full Adaptive RAG: In-memory cache, Two-Stage Router, pre-filtered retrieval, and grounded synthesis."""
-    cached = _GLOBAL_RAG_CACHE.get(question, governorate, category)
+    cached = _GLOBAL_RAG_CACHE.get(question, governorate, category, days, top_k, history, discovery_approved)
     if cached is not None:
         return cached
 
@@ -2528,8 +3158,9 @@ def answer_question_with_rag(
         days=days,
         top_k=top_k,
         history=history,
+        discovery_approved=discovery_approved,
     )
-    _GLOBAL_RAG_CACHE.set(question, result, governorate, category)
+    _GLOBAL_RAG_CACHE.set(question, result, governorate, category, days, top_k, history, discovery_approved)
     return result
 
 
@@ -2540,22 +3171,28 @@ def answer_question_with_rag_stream(
     days: int | None = None,
     top_k: int = 5,
     history: list[dict[str, str]] | None = None,
+    discovery_approved: bool = False,
 ) -> Generator[str, None, None]:
     """Stream RAG response via Server-Sent Events (SSE) with instant token delivery."""
     # 1. Check in-memory cache (sub-millisecond instant return)
-    cached = _GLOBAL_RAG_CACHE.get(question, governorate, category)
+    cached = _GLOBAL_RAG_CACHE.get(question, governorate, category, days, top_k, history, discovery_approved)
     if cached is not None:
         ans = cached.get("answer", "")
         words = ans.split(" ")
         for i, w in enumerate(words):
             chunk = (w + " ") if i < len(words) - 1 else w
             yield f"data: {json.dumps({'type': 'token', 'content': chunk}, ensure_ascii=False)}\n\n"
-        yield f"data: {json.dumps({'type': 'final', 'answer': ans, 'sources': cached.get('sources', []), 'cited_indices': cached.get('cited_indices', [])}, ensure_ascii=False)}\n\n"
+        yield f"data: {json.dumps({'type': 'final', 'answer': ans, 'sources': cached.get('sources', []), 'cited_indices': cached.get('cited_indices', []), 'evidence_assessment': cached.get('evidence_assessment'), 'needs_discovery_approval': bool(cached.get('needs_discovery_approval'))}, ensure_ascii=False)}\n\n"
         yield 'data: {"type": "done"}\n\n'
         return
 
     # 2. Yield instant initial status ping to avoid HTTP timeout and notify client immediately
-    yield f"data: {json.dumps({'type': 'status', 'stage': 'searching', 'message': 'جاري البحث في الأخبار...'}, ensure_ascii=False)}\n\n"
+    initial_status = (
+        "جاري توسيع البحث في مواقع الأخبار والقنوات والخلاصات العامة ويوتيوب ومراجعة الأدلة..."
+        if discovery_approved
+        else "جاري البحث في أرشيف الأخبار..."
+    )
+    yield f"data: {json.dumps({'type': 'status', 'stage': 'searching', 'message': initial_status}, ensure_ascii=False)}\n\n"
 
     # 3. Start execution in background worker thread with token queue
     token_queue: queue.Queue[Any] = queue.Queue()
@@ -2571,10 +3208,11 @@ def answer_question_with_rag_stream(
                 days=days,
                 top_k=top_k,
                 history=history,
+                discovery_approved=discovery_approved,
                 stream_callback=lambda delta: token_queue.put(delta),
             )
             res_container["res"] = res
-            _GLOBAL_RAG_CACHE.set(question, res, governorate, category)
+            _GLOBAL_RAG_CACHE.set(question, res, governorate, category, days, top_k, history, discovery_approved)
         except Exception as exc:
             logger.error("Error in RAG stream worker: %s", exc, exc_info=True)
             res_container["err"] = str(exc)
@@ -2585,10 +3223,34 @@ def answer_question_with_rag_stream(
     worker_thread.start()
 
     tokens_emitted = 0
+    try:
+        stream_timeout_seconds = float(os.environ.get("RAG_STREAM_TIMEOUT_SECONDS", "180"))
+    except (TypeError, ValueError):
+        stream_timeout_seconds = 180.0
+    stream_deadline = time.monotonic() + max(30.0, stream_timeout_seconds)
+    timed_out = False
     while True:
+        remaining = stream_deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = worker_thread.is_alive()
+            if timed_out:
+                logger.error(
+                    "RAG stream exceeded %.0f seconds for question: %s",
+                    stream_timeout_seconds,
+                    question[:240],
+                )
+            break
         try:
-            item = token_queue.get(timeout=35.0)
+            item = token_queue.get(timeout=min(15.0, remaining))
         except queue.Empty:
+            if worker_thread.is_alive():
+                waiting_message = (
+                    "ما زلت أبحث في المصادر الإضافية وأراجع الأدلة؛ قد يستغرق ذلك وقتًا أطول..."
+                    if discovery_approved
+                    else "ما زلت أبحث وأراجع المصادر؛ قد يستغرق تجهيز هذه الإجابة وقتًا أطول من المعتاد..."
+                )
+                yield f"data: {json.dumps({'type': 'status', 'stage': 'working', 'message': waiting_message}, ensure_ascii=False)}\n\n"
+                continue
             break
 
         if item is done_sentinel:
@@ -2602,7 +3264,11 @@ def answer_question_with_rag_stream(
 
     res = res_container.get("res")
     if not res:
-        err_msg = res_container.get("err") or "عذرًا، حدث خطأ أثناء تجهيز الإجابة."
+        err_msg = res_container.get("err") or (
+            "عذرًا، استغرق تجهيز الإجابة وقتًا أطول من الحد المسموح. جرّب مرة أخرى بعد قليل."
+            if timed_out
+            else "عذرًا، حدث خطأ أثناء تجهيز الإجابة. راجع سجل تشغيل الـAPI لمعرفة السبب."
+        )
         yield f"data: {json.dumps({'type': 'token', 'content': err_msg}, ensure_ascii=False)}\n\n"
         yield f"data: {json.dumps({'type': 'final', 'answer': err_msg, 'sources': [], 'cited_indices': []}, ensure_ascii=False)}\n\n"
         yield 'data: {"type": "done"}\n\n'
@@ -2617,7 +3283,7 @@ def answer_question_with_rag_stream(
             chunk = (w + " ") if i < len(words) - 1 else w
             yield f"data: {json.dumps({'type': 'token', 'content': chunk}, ensure_ascii=False)}\n\n"
 
-    yield f"data: {json.dumps({'type': 'final', 'answer': ans, 'sources': res.get('sources', []), 'cited_indices': res.get('cited_indices', [])}, ensure_ascii=False)}\n\n"
+    yield f"data: {json.dumps({'type': 'final', 'answer': ans, 'sources': res.get('sources', []), 'cited_indices': res.get('cited_indices', []), 'evidence_assessment': res.get('evidence_assessment'), 'needs_discovery_approval': bool(res.get('needs_discovery_approval'))}, ensure_ascii=False)}\n\n"
     yield 'data: {"type": "done"}\n\n'
 
 

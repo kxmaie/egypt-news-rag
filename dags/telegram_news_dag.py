@@ -20,7 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("EGYPT_NEWS_BASE_DIR", str(PROJECT_ROOT))
 
-from src.social_collector import run_social_news_pipeline
+from src.telegram_collector import run_telegram_news_pipeline
 
 CAIRO_TZ = pendulum.timezone("Africa/Cairo")
 
@@ -33,22 +33,24 @@ default_args = {
 
 
 @dag(
-    dag_id="egypt_news_social_pulse",
-    description="سحب وتحليل أخبار السوشيال ميديا (تليجرام، ريديت مصر، وجوجل نيوز) كل 15 دقيقة بتوقيت القاهرة (بفارق 7 دقائق عن الاسكرابر الرئيسي)",
+    dag_id="egypt_news_telegram",
+    description="Telegram-only news collection and analysis every 15 minutes, staggered from article scraping.",
+    # Article scraping runs at :00, :15, :30, :45. Stagger Telegram by 7 minutes
+    # to reduce CPU and database contention while preserving the 15-minute cadence.
     schedule="7,22,37,52 * * * *",
     start_date=pendulum.datetime(2026, 1, 1, tz=CAIRO_TZ),
     catchup=False,
     max_active_runs=1,
     default_args=default_args,
-    tags=["egypt-news", "telegram", "reddit", "social", "rag", "cairo-time"],
+    tags=["egypt-news", "telegram", "rag", "cairo-time"],
     params={
         "limit_per_source": Param(
             default=5,
             type="integer",
             minimum=1,
             maximum=25,
-            title="عدد المنشورات لكل مصدر سوشيال",
-            description="عدد أحدث المنشورات المطلوب سحبها من كل قناة تليجرام أو مجتمع ريديت أو خلاصة RSS.",
+            title="عدد المنشورات لكل قناة تليجرام",
+            description="عدد أحدث المنشورات المطلوب سحبها من كل قناة تليجرام في كل تشغيل.",
         ),
         "use_llm_analysis": Param(
             default=True,
@@ -58,24 +60,24 @@ default_args = {
         ),
     },
 )
-def egypt_news_social_pulse_dag():
-    @task(task_id="ingest_and_analyze_social_news")
-    def ingest_and_analyze_social_news(**context) -> Dict[str, Any]:
+def egypt_news_telegram_dag():
+    @task(task_id="ingest_and_analyze_telegram_news")
+    def ingest_and_analyze_telegram_news(**context) -> Dict[str, Any]:
         dag_params = context.get("params") or {}
         limit = int(dag_params.get("limit_per_source", 5))
         use_llm = bool(dag_params.get("use_llm_analysis", True))
 
-        summary = run_social_news_pipeline(
+        summary = run_telegram_news_pipeline(
             limit_per_source=limit,
             use_llm_analysis=use_llm,
         )
         print("=" * 70)
-        print("تقرير سحب وتحليل أخبار السوشيال ميديا (Telegram + Reddit + RSS):")
+        print("Telegram news collection report:")
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         print("=" * 70)
         return summary
 
-    ingest_and_analyze_social_news()
+    ingest_and_analyze_telegram_news()
 
 
-egypt_news_social_pulse_dag()
+egypt_news_telegram_dag()

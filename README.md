@@ -1,6 +1,6 @@
 # منصة متابعة وتحليل الأخبار المصرية (Airflow + Qwen Gold + Whisper + PostgreSQL + 3D Map UI + Hybrid RAG)
 
-منصة ذكاء إخباري متكاملة لجمع الأخبار المصرية من **المواقع الإخبارية (5 مواقع) + فيديوهات YouTube (شورتس وطويلة من 8 قنوات + اكتشاف مفتوح) + 12 قناة Telegram (عبر `t.me/s` و `Telethon MTProto`) + Google News مصر**، تنظيفها وتفريغها صوتيًا عبر **`faster-whisper`**، وتحليلها باستخدام **`Qwen 2.5 (qwen2.5:3b)`** عبر **Ollama** لاستخراج (الملخص العربي، الكيانات، الأحداث والمواقع، المشكلات الخدمية وخطورتها، وتقييم الأثر على مصر)، ثم تخزين طبقة **Gold** في **PostgreSQL (`egypt_news_gold`)** وعرضها في **واجهة خريطة مصر التفاعلية ثلاثية الأبعاد (Three.js + GSAP)** مع **مساعد ذكي (Adaptive Hybrid RAG)** موثّق بالمصادر.
+منصة ذكاء إخباري متكاملة لجمع الأخبار المصرية من **المواقع الإخبارية + قنوات Telegram العامة + فيديوهات YouTube**، وتنظيفها وتحليلها باستخدام **Qwen 2.5** عبر **Ollama** لاستخراج الملخصات والكيانات والأحداث والمشكلات والأثر، ثم تخزين طبقة **Gold** في PostgreSQL وواجهة خريطة تفاعلية مع مساعد Hybrid RAG موثق بالمصادر.
 
 ---
 
@@ -15,8 +15,8 @@
 | **الكيانات المستخرجة (`article_entities`)** | **13,042+ إشارة** (**6,540+ كيان فريد**) |
 | **الأحداث والمواقع الجغرافية** | **1,619+ حدث** عبر **27 محافظة مصرية** |
 | **المشكلات الخدمية وتقييمات الأثر** | **1,507+ مشكلة** • **4,997+ تقييم أثر** • **766+ تنبيه عالي الأثر** |
-| **دقة اختبار التوجيه (`tests/test_router_eval.py`)** | **43/43 PASSED (100.0%)** |
-| **الالتزام بالمصادر ومنع الهلوسة (`tests/test_rag_benchmark.py`)** | **Citation Grounding 100% (24/24)** • **Guardrail 100%** • **Clean Arabic 100%** |
+| **اختبار التوجيه (`tests/test_router_eval.py`)** | مجموعة محلية من 43 حالة؛ النتيجة تصف هذه الحالات فقط ولا تعني دقة عامة بنسبة 100% |
+| **فحوص الشات بوت (`tests/test_rag_benchmark.py`)** | صلاحية مرجع الاستشهاد، سلوك الامتناع، ونظافة النص. صلاحية المرجع لا تقيس دعم المصدر لكل ادعاء دلاليًا. |
 | **زمن الاستجابة المقاس (Measured Latency)** | **Fast-Path / SQL: p50 = 431 ms (p95 = 1.33s)** • **Local Hybrid RAG + Qwen: p50 = 11.7s (p95 = 13.3s)** |
 
 ---
@@ -26,20 +26,20 @@
 ```text
 egypt-news-rag/
 ├── api/
-│   └── app.py                            # FastAPI Backend (خريطة مصر، الشورتس، نبض السوشيال، والـ Hybrid RAG)
+│   └── app.py                            # FastAPI Backend (خريطة مصر، الشورتس، Telegram، والـ Hybrid RAG)
 ├── config/
 │   ├── sources.json                      # إعدادات المواقع الإخبارية (اليوم السابع، المصري اليوم، القاهرة 24، مصراوي، الشروق)
-│   └── social_sources.json               # إعدادات 12 قناة تليجرام إخبارية واقتصادية، جوجل نيوز، وريديت مصر
+│   └── telegram_sources.json              # إعداد قنوات Telegram العامة
 ├── dags/
 │   ├── egypt_news_scraping_dag.py        # Airflow DAG رئيسي (7 مهام) يعمل كل 15 دقيقة (:00, :15, :30, :45)
-│   ├── social_news_dag.py                # Airflow DAG لنبض السوشيال يعمل كل 15 دقيقة (:07, :22, :37, :52)
+│   ├── telegram_news_dag.py              # Airflow DAG لـ Telegram كل 15 دقيقة بإزاحة 7 دقائق عن جامع المواقع
 │   └── youtube_shorts_dag.py             # Airflow DAG لمقاطع YouTube Shorts + Whisper يعمل كل ساعتين
 ├── sql/
 │   └── gold_schema.sql                   # مخطط قاعدة البيانات (12 جدولًا لطبقة Gold والـ RAG Chunks)
 ├── src/
 │   ├── scraper.py                        # محرك السحب الهجين للمواقع الإخبارية (HTML + Pagination + RSS)
 │   ├── youtube_collector.py              # سحب فيديوهات يوتيوب (شورتس + طويلة) + اكتشاف مفتوح + Whisper + Multi-Chunking
-│   ├── social_collector.py               # سحب تليجرام (t.me/s) + جوجل نيوز + Reddit OAuth + Qwen Gold
+│   ├── telegram_collector.py             # جمع منشورات Telegram وتحليلها وفهرستها في Gold/RAG
 │   ├── telegram_mtproto.py               # اكتشاف قنوات تليجرام عالميًا (Telethon MTProto) + Backfill و Real-Time Stream
 │   ├── transform.py                      # تطبيع العربية، توحيد التواريخ، فلتر الحداثة والضوضاء
 │   ├── storage.py                        # الكتابة الذرّية (Atomic Write)، منع التكرار، ومؤشرات جودة المصادر
@@ -48,17 +48,18 @@ egypt-news-rag/
 │   ├── db_loader.py                      # رفع مخرجات طبقة Gold إلى PostgreSQL
 │   ├── query_router.py                   # توجيه ذكي للاستعلامات (SQL حتمي للعدادات، المحافظات، السياق المتعدد، ومنع الهلوسة)
 │   ├── rag_engine.py                     # التقطيع الدلالي، Embeddings (paraphrase-multilingual)، والـ Hybrid RAG
+│   ├── rag_evidence_assessment.py        # بوابة كفاية الأدلة وعقود الأسئلة الحساسة قبل التوليد
 │   └── evaluate_pipeline.py              # توليد تقرير التقييم والأداء الرسمي (evaluation_report.json)
 ├── tests/
-│   └── test_router_eval.py               # بنشمارك التقييم الآلي للشات بوت (43 سؤالًا — 100% دقة)
+│   └── test_router_eval.py               # مجموعة تقييم محلية لتوجيه الاستعلامات (43 حالة اختبار)
 ├── web/
-│   ├── index.html                        # واجهة خريطة مصر 3D + 8 تبويبات (بما فيها فيديوهات شورتس ونبض السوشيال) + الشات بوت
+│   ├── index.html                        # واجهة خريطة مصر 3D + تبويب فيديوهات وTelegram + الشات بوت
 │   ├── styles.css                        # تصميم RTL متجاوب مع دعم إمكانية الوصول (Accessibility)
 │   └── app.js                            # خريطة مصر 3D (Three.js + GSAP)، مشغل الشورتس المدمج، والـ SSE Streaming
-├── .env.example                          # نموذج إعدادات PostgreSQL و Reddit OAuth
+├── .env.example                          # نموذج إعدادات PostgreSQL وTelegram MTProto الاختياري
 ├── docker-compose.yaml                   # تشغيل Airflow بتوقيت القاهرة على منفذ 8085
 ├── requirements.txt                      # المكتبات المطلوبة (بما فيها yt-dlp و youtube-transcript-api و faster-whisper)
-└── run_scraper.py                        # تشغيل السحب من التيرمنال (يدعم --include-shorts و --include-social)
+└── run_scraper.py                        # تشغيل السحب من التيرمنال (يدعم --include-shorts و --include-telegram)
 ```
 
 ---
@@ -66,17 +67,12 @@ egypt-news-rag/
 ## 1. مصادر البيانات (Multi-Channel Ingestion)
 
 1. **المواقع الإخبارية (5 مواقع):** اليوم السابع، المصري اليوم، القاهرة 24، مصراوي، الشروق.
-2. **فيديوهات YouTube (شورتس + تقارير طويلة):** 8 قنوات إخبارية مصرية + **اكتشاف مفتوح على يوتيوب كله** + **بحث لحظي On-Demand** في الشات بوت.
+2. **البحث الإضافي بموافقة المستخدم:** عند نقص الأدلة، يسأل المساعد المستخدم قبل توسيع البحث. بعد الموافقة يستخدم محرك بحث لاكتشاف الروابط داخل نطاقات الصحف المعرفة في `config/sources.json`، ثم يجلب نص المقال الأصلي ويتحقق منه؛ كما يفحص قنوات Telegram المهيأة وفيديوهات YouTube الإخبارية ذات التفريغ النصي. نتائج البحث الخارجية وسيلة لاكتشاف الرابط فقط وليست مصدرًا للإجابة أو سجلات محفوظة في قاعدة البيانات.
    - يستخرج الترجمة العربية الآلية (`youtube-transcript-api`)، وفي حال عدم توفرها ينزل الصوت مؤقتًا ويفرّغه محليًا عبر **`faster-whisper`** ثم يقطّع الفيديوهات الطويلة بنظام **Sliding-Window Multi-Chunking** ويحسب Ollama Embeddings.
-3. **نبض السوشيال (تليجرام + جوجل نيوز + ريديت):**
-   - **تليجرام (12 قناة إخبارية واقتصادية مصرية وعربية):** القاهرة الإخبارية، العربية، الحدث، الشرق أخبار، الشرق اقتصاد، صدى البلد، اليوم السابع، أخبار مصر، الصرف اليوم (الجنيه المصري)، وأسعار الحديد والذهب والعملات (مع دعم الاكتشاف التلقائي عبر `src/telegram_mtproto.py`).
-   - **جوجل نيوز مصر (RSS)** + دعم **Reddit OAuth** (`r/Egypt`, `r/PersonalFinanceEgypt`).
-
----
-
+3. **Telegram:** يجمع النظام المنشورات العامة من القنوات المحددة في config/telegram_sources.json، ويحلل الجديد ويضيفه إلى قاعدة Gold وفهرس RAG.
 ## 2. معمارية قاعدة البيانات (`egypt_news_gold` — 12 جدولًا)
 
-1. `analyzed_articles`: الجدول الرئيسي للمقالات والفيديوهات ومنشورات السوشيال المحللة (`canonical_url UNIQUE`).
+1. `analyzed_articles`: الجدول الرئيسي للمقالات والفيديوهات ومنشورات Telegram المحللة (`canonical_url UNIQUE`).
 2. `article_entities`: الكيانات المستخرجة (`شخص`, `مؤسسة`, `دولة`, `مكان`, `مشروع`).
 3. `country_impact_assessments`: تقييم الأثر (`impact_label`, `impact_level`, `impact_scope`, `rationale`, `evidence`, `confidence_score`).
 4. `article_events`: الوقائع والأحداث الفعلية (`event_title`, `event_type`, `action`, `event_status`, `event_date`, `expected_outcome`).
@@ -101,7 +97,7 @@ docker compose up -d --build
 - **لوحة تحكم Airflow:** `http://localhost:8085` (`admin` / `admin`)
 - **الـ DAGs المجدولة تلقائيًا:**
   - **`egypt_news_dynamic_scraper`** (كل 15 دقيقة — `:00, :15, :30, :45`): سحب المواقع -> تنظيف -> تحليل Qwen -> الميزات الذكية -> PostgreSQL.
-  - **`egypt_news_social_pulse`** (كل 15 دقيقة بترحيل 7 دقائق — `:07, :22, :37, :52` لمنع التزاحم على GPU): سحب وتحليل تليجرام (12 قناة) + ريديت + جوجل نيوز.
+  - **egypt_news_telegram** (كل 15 دقيقة — :07, :22, :37, :52): سحب وتحليل قنوات Telegram بإزاحة 7 دقائق عن جامع المواقع لتقليل الضغط والتزاحم. قفل GPU ينسق استدعاءات النماذج المحلية.
   - **`egypt_news_youtube_shorts`** (كل ساعتين): سحب 8 قنوات شورتس + تفريغ Captions/Whisper + تحليل Qwen + Embeddings.
 
 ---
@@ -125,18 +121,26 @@ python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
 - **توثيق الـ API (Swagger):** `http://127.0.0.1:8000/docs`
 - **أهم نقاط النهاية الجديدة:**
   - `GET /api/shorts` و `POST /api/admin/ingest-shorts`
-  - `GET /api/social?platform=telegram|reddit|google_news` و `POST /api/admin/ingest-social`
+  - GET /api/telegram و POST /api/admin/ingest-telegram
   - `POST /api/rag/ask` و `POST /api/rag/ask/stream` (SSE)
 
 ---
 
 ## 5. الاختبار والتقييم
 
+### بوابة كفاية الأدلة وعقود الأسئلة
+
+قبل إرسال السياق إلى نموذج الإجابة، يراجع `src/rag_evidence_assessment.py` صلاحية الرابط والعنوان وطول الدليل، وتوافق المكان وتاريخ النشر وموضوع السؤال. أسئلة الأشخاص تشترط ظهور الاسم المطلوب في النص؛ ولا تعرض النتائج المشابهة دلاليًا عن شخص آخر كبدائل. أسئلة المقارنة أو التي تطلب أكثر من مصدر لا تمر للتوليد إلا بعد توافر الحد الأدنى المطلوب؛ وإذا فشل أرشيف الأخبار، يحاول النظام بحثًا مباشرًا محدودًا في مواقع الصحف المهيأة والقنوات الموثوقة ثم يعيد تقييم الأدلة.
+
+أسئلة الأسعار والطقس لها عقود أكثر تحفظًا: السعر يحتاج نصًا يذكر السلعة والقيمة والوحدة/العملة مع تاريخ نشر مناسب، والطقس يحتاج تقريرًا حديثًا يربط توقعات الطقس بجهة الأرصاد. عند غياب دليل يطابق العقد، يمتنع النظام بدل نقل سعر أو توقع قديم على أنه حالي. الإجابات لهذه العقود تُبنى من جمل مقتبسة من الدليل المقبول، ويظهر ملخص التقييم في `evidence_assessment` ضمن رد الـ API وحدث SSE النهائي.
+
+هذه البوابة فحوص قواعدية قابلة للمراجعة وليست حكمًا دلاليًا كاملًا على كل ادعاء؛ لذلك تظل جودة المصدر وتغطية البيانات عاملين مؤثرين.
+
 ```powershell
 # اختبار دقة توجيه الشات بوت ومنع الهلوسة (43 سؤالًا)
 python tests/test_router_eval.py
 
-# قياس زمن الاستجابة (p50/p95 Latency) والالتزام بالمصادر (Citation Grounding %)
+# قياس زمن الاستجابة وصلاحية مراجع الاستشهاد (لا يقيس دعم الادعاءات دلاليًا)
 python tests/test_rag_benchmark.py
 
 # توليد تقرير تقييم الـ Pipeline الكامل

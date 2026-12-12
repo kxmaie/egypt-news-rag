@@ -1,4 +1,4 @@
-"""End-to-End RAG Latency (p50/p95) & Citation Faithfulness Benchmark.
+"""End-to-End RAG latency, citation-reference, and guardrail checks.
 
 Runs live queries through `answer_question_with_rag` covering:
 - Chitchat fast-path
@@ -43,7 +43,7 @@ BENCHMARK_QUERIES: list[dict[str, Any]] = [
     # 3. High-Impact News
     {"q": "أهم الأخبار عالية الأثر في مصر اليوم؟", "group": "rag_search", "expect_sources": True, "expect_abstention": False},
 
-    # 4. Hybrid Vector + Lexical RAG (Websites, Governorates, YouTube Shorts, Social)
+    # 4. Hybrid Vector + Lexical RAG (Websites, Governorates, YouTube Shorts, Telegram)
     {"q": "ما آخر أخبار محافظة القاهرة؟", "group": "rag_search", "expect_sources": True, "expect_abstention": False},
     {"q": "ما تفاصيل بقع الزيت وتلوث الشاطئ في بورسعيد؟", "group": "rag_search", "expect_sources": True, "expect_abstention": False},
     {"q": "ما أخبار الأهلي والزمالك في الرياضة؟", "group": "rag_search", "expect_sources": True, "expect_abstention": False},
@@ -120,22 +120,20 @@ def run_rag_benchmark() -> dict[str, Any]:
 
         cited_nums = [int(m) for m in CITATION_RE.findall(ans)]
         valid_source_urls = [s for s in sources if isinstance(s, dict) and s.get("canonical_url")]
-        query_grounded = True
+        citation_references_valid = True
 
         if item["expect_sources"]:
             rag_queries_expected += 1
             if valid_source_urls:
                 rag_queries_with_sources += 1
+            if not cited_nums:
+                citation_references_valid = False
             for n in cited_nums:
                 total_citations += 1
                 if 1 <= n <= len(sources) and sources[n - 1].get("canonical_url"):
                     grounded_citations += 1
                 else:
-                    query_grounded = False
-            # If answer has sources and no bracketed citations, still verify sources are valid
-            if not cited_nums and valid_source_urls:
-                total_citations += len(valid_source_urls)
-                grounded_citations += len(valid_source_urls)
+                    citation_references_valid = False
 
         guardrail_ok = True
         if item["expect_abstention"]:
@@ -146,7 +144,7 @@ def run_rag_benchmark() -> dict[str, Any]:
             if guardrail_ok:
                 guardrail_passed += 1
 
-        status = "PASS" if (not cjk_found and query_grounded and guardrail_ok) else "WARN"
+        status = "PASS" if (not cjk_found and citation_references_valid and guardrail_ok) else "WARN"
         print(
             f"[{idx:02d}/{len(BENCHMARK_QUERIES):02d}] {status} | {group:10s} | {elapsed_ms:7.1f} ms | "
             f"sources={len(sources)} | cites={len(cited_nums)} | Q: {q}"
@@ -158,14 +156,14 @@ def run_rag_benchmark() -> dict[str, Any]:
                 "latency_ms": elapsed_ms,
                 "sources_count": len(sources),
                 "citations_count": len(cited_nums),
-                "grounded": query_grounded,
+                "citation_references_valid": citation_references_valid,
                 "guardrail_ok": guardrail_ok,
                 "cjk_clean": not cjk_found,
             }
         )
 
-    citation_grounding_pct = (
-        round((grounded_citations / total_citations) * 100.0, 1) if total_citations else 100.0
+    citation_reference_validity_pct = (
+        round((grounded_citations / total_citations) * 100.0, 1) if total_citations else None
     )
     source_coverage_pct = (
         round((rag_queries_with_sources / rag_queries_expected) * 100.0, 1) if rag_queries_expected else 100.0
@@ -188,10 +186,11 @@ def run_rag_benchmark() -> dict[str, Any]:
             "rag_search_p95": percentile(rag_latencies, 95),
             "guardrail_p50": percentile(guardrail_latencies, 50),
         },
-        "faithfulness": {
-            "citation_grounding_pct": citation_grounding_pct,
-            "grounded_citations": grounded_citations,
+        "citation_checks": {
+            "reference_validity_pct": citation_reference_validity_pct,
+            "valid_references": grounded_citations,
             "total_citations": total_citations,
+            "semantic_claim_support": "not_measured",
             "rag_source_coverage_pct": source_coverage_pct,
             "hallucination_guardrail_pct": guardrail_pct,
             "arabic_clean_pct": arabic_clean_pct,
@@ -208,7 +207,7 @@ def run_rag_benchmark() -> dict[str, Any]:
     print(f"OVERALL LATENCY : mean={report['latency_ms']['overall_mean']} ms | p50={report['latency_ms']['overall_p50']} ms | p95={report['latency_ms']['overall_p95']} ms")
     print(f"FAST-PATH (SQL) : p50={report['latency_ms']['fast_path_p50']} ms | p95={report['latency_ms']['fast_path_p95']} ms")
     print(f"HYBRID RAG      : p50={report['latency_ms']['rag_search_p50']} ms | p95={report['latency_ms']['rag_search_p95']} ms")
-    print(f"FAITHFULNESS    : Citation Grounding={citation_grounding_pct}% ({grounded_citations}/{total_citations}) | Guardrail={guardrail_pct}% | Clean Arabic={arabic_clean_pct}%")
+    print(f"CITATIONS       : Reference validity={citation_reference_validity_pct}% ({grounded_citations}/{total_citations}); semantic claim support is not measured | Guardrail={guardrail_pct}% | Clean Arabic={arabic_clean_pct}%")
     print(f"REPORT SAVED TO : {out_path}")
     print("=" * 72)
     return report

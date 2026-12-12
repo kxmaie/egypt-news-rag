@@ -3,7 +3,7 @@
 Capabilities:
 1. `--discover`: Uses Telegram's official `contacts.Search` API to automatically discover
    active public Egyptian news channels across all of Telegram and merge them into
-   `config/social_sources.json`.
+   `config/telegram_sources.json`.
 2. `--backfill`: Pulls the latest messages from all configured/discovered Telegram channels
    and ingests them through Qwen Gold LLM + Ollama Embeddings into PostgreSQL.
 3. `--stream`: Real-time event listener (`events.NewMessage`) that ingests breaking news
@@ -35,11 +35,11 @@ if str(PROJECT_ROOT) not in sys.path:
 import psycopg2
 
 from src.db_loader import _load_env_file, get_db_config
-from src.social_collector import (
-    SOCIAL_CONFIG_PATH,
-    _clean_social_text,
-    load_social_sources_config,
-    process_and_ingest_social_post,
+from src.telegram_collector import (
+    TELEGRAM_CONFIG_PATH,
+    _clean_telegram_text,
+    load_telegram_sources_config,
+    process_and_ingest_telegram_post,
 )
 
 logger = logging.getLogger("telegram_mtproto")
@@ -121,7 +121,7 @@ async def discover_egypt_news_channels(
     from telethon.tl.types import Channel
 
     search_terms = keywords or DISCOVERY_KEYWORDS
-    cfg = load_social_sources_config()
+    cfg = load_telegram_sources_config()
     existing_handles = {
         (ch.get("handle") or "").lower()
         for ch in (cfg.get("telegram_channels") or [])
@@ -171,9 +171,9 @@ async def discover_egypt_news_channels(
                     "egypt_focus": True,
                 }
             )
-        with open(SOCIAL_CONFIG_PATH, "w", encoding="utf-8") as f:
+        with open(TELEGRAM_CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        logger.info(f"Saved {len(newly_found)} newly discovered channels to {SOCIAL_CONFIG_PATH}.")
+        logger.info(f"Saved {len(newly_found)} newly discovered channels to {TELEGRAM_CONFIG_PATH}.")
 
     return newly_found
 
@@ -183,7 +183,7 @@ async def backfill_telegram_channels(
     use_llm_analysis: bool = True,
 ) -> dict[str, int]:
     """Pull latest messages from all configured Telegram channels via MTProto API."""
-    cfg = load_social_sources_config()
+    cfg = load_telegram_sources_config()
     channels = cfg.get("telegram_channels") or []
     fetched = 0
     ingested = 0
@@ -199,7 +199,7 @@ async def backfill_telegram_channels(
                 try:
                     async for msg in client.iter_messages(handle, limit=limit_per_channel):
                         raw_text = (msg.message or "").strip()
-                        clean_text = _clean_social_text(raw_text)
+                        clean_text = _clean_telegram_text(raw_text)
                         if len(clean_text) < 30:
                             continue
                         fetched += 1
@@ -212,7 +212,7 @@ async def backfill_telegram_channels(
                             "platform": "telegram",
                         }
                         try:
-                            if process_and_ingest_social_post(
+                            if process_and_ingest_telegram_post(
                                 conn, post, source_name=source_name, use_llm_analysis=use_llm_analysis
                             ):
                                 ingested += 1
@@ -237,7 +237,7 @@ async def stream_realtime_telegram_news(use_llm_analysis: bool = True) -> None:
     """Real-time event listener ingesting new posts within seconds across all configured channels."""
     from telethon import events
 
-    cfg = load_social_sources_config()
+    cfg = load_telegram_sources_config()
     channels = cfg.get("telegram_channels") or []
     handle_to_name = {
         (ch.get("handle") or "").lower(): ch.get("source_name") or f"@{ch.get('handle')} (تليجرام)"
@@ -246,7 +246,7 @@ async def stream_realtime_telegram_news(use_llm_analysis: bool = True) -> None:
     }
     handles = list(handle_to_name.keys())
     if not handles:
-        raise RuntimeError("No Telegram channels configured in config/social_sources.json.")
+        raise RuntimeError("No Telegram channels configured in config/telegram_sources.json.")
 
     client = _create_client()
     await client.start()
@@ -255,7 +255,7 @@ async def stream_realtime_telegram_news(use_llm_analysis: bool = True) -> None:
     @client.on(events.NewMessage(chats=handles))
     async def _on_new_message(event):
         raw_text = (event.raw_text or "").strip()
-        clean_text = _clean_social_text(raw_text)
+        clean_text = _clean_telegram_text(raw_text)
         if len(clean_text) < 30:
             return
         chat = await event.get_chat()
@@ -271,7 +271,7 @@ async def stream_realtime_telegram_news(use_llm_analysis: bool = True) -> None:
         }
         try:
             with psycopg2.connect(**get_db_config()) as conn:
-                if process_and_ingest_social_post(
+                if process_and_ingest_telegram_post(
                     conn, post, source_name=source_name, use_llm_analysis=use_llm_analysis
                 ):
                     from src.rag_engine import _GLOBAL_RAG_CACHE

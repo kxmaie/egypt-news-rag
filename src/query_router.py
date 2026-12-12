@@ -88,12 +88,44 @@ def _detect_city_from_text(norm_q: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _is_entity_information_question(query: str) -> bool:
+    """Keep named-person/entity questions out of the greeting and small-talk route."""
+    normalized = _normalize_arabic_for_match(query).strip()
+    if normalized.startswith(("مين انت", "من انت", "مين صممك", "من صممك", "عرف نفسك")):
+        return False
+    patterns = (
+        r"^(?:تعرف|عارف|معلومات عن|ايه معلومات عن|ما معلومات عن|من هو|من هي|مين هو|مين هي|مين\s+\S+|اخبار عن|اخبار حول|اخر اخبار|احدث اخبار|ايه قصه عن|ايه قصه)\s+",
+    )
+    return len(normalized.split()) >= 3 and any(re.search(pattern, normalized) for pattern in patterns)
+
+
 def _check_chitchat(norm_q: str, words: list[str]) -> str | None:
     """Return tailored chitchat response if query is purely conversational or an incomplete filler."""
     if not words:
         return "أهلًا بك! كيف يمكنني مساعدتك اليوم في متابعة أحدث أخبار مصر ومحافظاتها؟"
 
-    clean_single = norm_q.strip()
+    clean_single = re.sub(r"[؟?!.,،؛:]+", "", norm_q).strip()
+
+    # Common Egyptian Arabic small talk must be handled before topic extraction.
+    # Keep these patterns anchored to the whole message so a real news question
+    # such as "عامل ايه في أسعار الذهب؟" continues to the news router.
+    small_talk_patterns = (
+        r"^(?:(?:طيب|طب)\s+)?(?:(?:و)?انت\s+)?عامل(?:ه)?\s+اي(?:ه)?(?:\s+(?:يا\s+)?(?:بوت|شات|باشا|فندم))?$",
+        r"^(?:طيب\s+)?اخبار(?:ك|\s+حضرتك)\s+اي(?:ه)?$",
+        r"^(?:طيب\s+)?الدنيا\s+معاك\s+اي(?:ه)?$",
+    )
+    if any(re.fullmatch(pattern, clean_single) for pattern in small_talk_patterns):
+        return "أنا تمام، شكرًا لسؤالك! تحب أساعدك في متابعة خبر أو معلومة من الأخبار؟"
+
+    # Stop obvious keyboard mashing before it reaches semantic retrieval.
+    # Keep the rule narrow so short names and valid Arabic words still pass.
+    if len(words) <= 2:
+        for token in words:
+            letters = re.sub(r"[^\w\u0600-\u06FF]", "", token)
+            if len(letters) >= 4:
+                most_repeated = max((letters.count(char) for char in set(letters)), default=0)
+                if len(set(letters)) <= 3 and most_repeated / len(letters) >= 0.65:
+                    return "مش قادر أفهم الكلمة دي. اكتب سؤالك أو الموضوع اللي تقصده، مثل: أخبار الصحة في دمياط أو سعر الذهب اليوم."
 
     # 1. Negative responses / Declining ("لا", "لأ", "لا شكرا", "مش عاوز", "كلا", إلخ)
     neg_phrases = (
@@ -123,6 +155,12 @@ def _check_chitchat(norm_q: str, words: list[str]) -> str | None:
     # 5. Thanks
     if any(w in words for w in ("شكرا", "شكرا لك", "تسلم", "تسلم ايدك", "يعطيك العافيه", "الله يعطيك العافيه")) and len(words) <= 4:
         return "العفو! في خدمتك دائمًا لمتابعة أي تطورات إخبارية أو استفسارات أخرى."
+
+    # Clearly out-of-domain requests should not fall through to news retrieval/LLM generation.
+    out_of_scope_terms = ("وصفه", "طبخه", "اطبخ", "مكونات", "كيكه", "اغنيه", "قصيده", "نكت", "ترجم", "ترجمه")
+    news_context_terms = ("خبر", "اخبار", "صحيفه", "مصدر", "محافظه", "قرار", "سعر", "ذهب", "دولار", "وزير")
+    if any(term in clean_single for term in out_of_scope_terms) and not any(term in clean_single for term in news_context_terms):
+        return "أنا متخصص في الأخبار المصرية والبيانات المرصودة، ومش بقدر أكتب وصفات أو محتوى خارج نطاق الأخبار. أقدر أساعدك بخبر أو قرار أو سعر ورد في المصادر."
 
     # 6. Bot identity
     if any(clean_single.startswith(g) or clean_single == g for g in ("من انت", "مين انت", "عرف نفسك", "مين صممك")):
@@ -177,7 +215,7 @@ def route_query_fast_path(
     words = norm_q.split()
 
     # 1. Chitchat & Conversational Filter
-    chitchat_reply = _check_chitchat(norm_q, words)
+    chitchat_reply = None if _is_entity_information_question(query) else _check_chitchat(norm_q, words)
     if chitchat_reply:
         return RoutedQuery(
             intent="chitchat",
@@ -263,6 +301,21 @@ def route_query_fast_path(
             category=category,
             timeframe_days=timeframe_days or 1,
             target_date=target_date,
+            confidence_source="fast_path",
+        )
+
+    # Very short, unrecognized input is more likely a typo/noise than a news query.
+    # Route it to clarification instead of allowing vector search to return an arbitrary neighbor.
+    short_query_cues = {
+        "اخبار", "الاخبار", "خبر", "عن", "مين", "من", "تعرف", "عارف", "ما", "ماذا",
+        "ايه", "اهم", "ابرز", "سعر", "اسعار", "كام", "كم", "عدد", "ماهو", "ماهي",
+    }
+    has_resolved_scope = bool(governorate or category or topic_label or target_date or timeframe_days or source_name)
+    if len(words) <= 2 and not has_resolved_scope and not (set(words) & short_query_cues):
+        return RoutedQuery(
+            intent="chitchat",
+            original_query=query,
+            chitchat_reply="مش واضح تقصد إيه. اكتب سؤالًا عن خبر أو شخص أو محافظة، مثل: ما آخر أخبار دمياط؟",
             confidence_source="fast_path",
         )
 
@@ -386,6 +439,13 @@ def route_query(
     routed = route_query_fast_path(query=query, history=history)
     if routed is not None:
         return routed
+
+    if _is_entity_information_question(query):
+        return RoutedQuery(
+            intent="news_search",
+            original_query=query,
+            confidence_source="fast_path",
+        )
 
     # Stage 2: LLM Router (if permitted and fast-path was uncertain)
     if allow_llm_fallback:

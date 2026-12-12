@@ -85,9 +85,9 @@ if __name__ == "__main__":
         help="عدد مقاطع الشورتس لكل قناة عند تفعيل --include-shorts",
     )
     parser.add_argument(
-        "--include-social",
+        "--include-telegram",
         action="store_true",
-        help="سحب وتحليل أحدث أخبار السوشيال ميديا (تليجرام، ريديت، وجوجل نيوز)",
+        help="سحب وتحليل أحدث المنشورات من قنوات تليجرام المهيأة",
     )
     args = parser.parse_args()
 
@@ -96,8 +96,8 @@ if __name__ == "__main__":
         from src.youtube_collector import run_youtube_shorts_pipeline
 
         report["youtube_shorts"] = run_youtube_shorts_pipeline(limit_per_channel=args.shorts_limit)
-    if args.include_social:
-        from src.social_collector import run_social_news_pipeline
+    if args.include_telegram:
+        from src.telegram_collector import run_telegram_news_pipeline
 
-        report["social_news"] = run_social_news_pipeline(limit_per_source=3)
+        report["telegram_news"] = run_telegram_news_pipeline(limit_per_source=3)
     print(json.dumps(report, ensure_ascii=False, indent=2))

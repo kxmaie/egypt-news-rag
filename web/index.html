@@ -7,7 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261207_ui3" />
+  <script>try { document.documentElement.dataset.theme = localStorage.getItem("egypt-news-theme") || "dark"; } catch (_) { document.documentElement.dataset.theme = "dark"; }</script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261211_light" />
   <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
 </head>
@@ -29,10 +30,11 @@
       <a href="#workspace" data-jump-tab="tab-impact">أهم الأخبار</a>
       <a href="#workspace" data-jump-tab="tab-all-articles">الأرشيف</a>
       <a href="#workspace" data-jump-tab="tab-shorts">▶ يوتيوب</a>
-      <a href="#workspace" data-jump-tab="tab-social">✈ تليجرام</a>
+      <a href="#workspace" data-jump-tab="tab-telegram">✈ تليجرام</a>
     </nav>
 
     <div class="nav-actions">
+      <button id="btn-toggle-theme" class="btn-icon theme-toggle" type="button" aria-label="تفعيل الوضع الفاتح" aria-pressed="false" title="تفعيل الوضع الفاتح">☀️</button>
       <button id="btn-toggle-motion" class="btn-icon" aria-pressed="false" title="إيقاف أو تشغيل الحركة">
         ⏸
       </button>
@@ -175,9 +177,9 @@
           <span class="wtab-dot dot-red" aria-hidden="true"></span>
           يوتيوب (<span id="kpi-shorts">0</span>)
         </button>
-        <button class="wtab" role="tab" aria-selected="false" data-target="tab-social">
+        <button class="wtab" role="tab" aria-selected="false" data-target="tab-telegram">
           <span class="wtab-dot dot-sky" aria-hidden="true"></span>
-          تليجرام (<span id="kpi-social">0</span>)
+          تليجرام (<span id="kpi-telegram">0</span>)
         </button>
       </div>
 
@@ -248,6 +250,35 @@
           </div>
         </div>
 
+        <div class="bento-box personal-feed-box" style="margin-bottom:22px;">
+          <div class="personal-feed-head">
+            <div>
+              <h4 class="bento-box-title">نشرة وتنبيهات حسب اهتماماتك</h4>
+              <p class="panel-sub">اختياراتك تُحفظ في هذا المتصفح، وتُستخدم لعرض الأخبار المطابقة.</p>
+            </div>
+            <button id="personal-notifications-toggle" class="btn-outline" type="button">تفعيل تنبيهات المتصفح</button>
+          </div>
+          <div class="personal-feed-filters">
+            <label>المحافظة
+              <select id="personal-gov-filter" class="gov-select"><option value="">كل المحافظات</option></select>
+            </label>
+            <label>القسم
+              <select id="personal-category-filter" class="gov-select">
+                <option value="">كل الأقسام</option><option>سياسة</option><option>اقتصاد</option><option>حوادث</option>
+                <option>رياضة</option><option>صحة</option><option>تعليم</option><option>مجتمع</option><option>تكنولوجيا</option>
+              </select>
+            </label>
+            <label>الفترة
+              <select id="personal-days-filter" class="gov-select">
+                <option value="1">آخر 24 ساعة</option><option value="3">آخر 3 أيام</option><option value="7">آخر 7 أيام</option><option value="30">آخر 30 يومًا</option>
+              </select>
+            </label>
+            <button id="personal-feed-save" class="btn-primary" type="button">حفظ وعرض</button>
+          </div>
+          <div id="personal-feed-status" class="panel-sub" aria-live="polite"></div>
+          <div id="personal-feed-grid" class="cards-grid"></div>
+        </div>
+
         <div class="bento-box" style="margin-bottom: 22px;">
           <h4 class="bento-box-title">أكثر الشخصيات والجهات تداولًا (اضغط على أي اسم لعرض أخباره):</h4>
           <div id="entities-cloud" class="entities-cloud"></div>
@@ -279,6 +310,7 @@
         <div class="panel-toolbar">
           <div>
             <h3>القصص المشتركة عبر المواقع المصرية</h3>
+            <p class="panel-sub">قارن العناوين والملخصات والنبرة وتوقيت النشر بين المصادر. تعدد التغطيات مؤشر على انتشار القصة في الأرشيف، وليس تأكيدًا لصحة كل تفاصيلها.</p>
           </div>
         </div>
         <div id="clusters-grid" class="clusters-grid"></div>
@@ -334,21 +366,28 @@
       </div>
 
       <!-- TAB 8: Telegram Live Channels -->
-      <div id="tab-social" class="wpanel" role="tabpanel">
+      <div id="tab-telegram" class="wpanel" role="tabpanel">
         <div class="panel-toolbar">
           <div>
-            <h3>أخبار قنوات تليجرام العاجلة (<span id="social-total">0</span> منشور)</h3>
+            <h3>أخبار قنوات تليجرام العاجلة (<span id="telegram-total">0</span> منشور)</h3>
             <p class="panel-sub">رصد مباشر من 25 قناة إخبارية واقتصادية مصرية على تليجرام</p>
           </div>
           <div class="filter-bar">
-            <input id="social-search" type="search" placeholder="ابحث في أخبار تليجرام..." class="gov-search-input" style="width: 240px;" aria-label="بحث في أخبار تليجرام" />
-            <button id="btn-refresh-social" class="btn-primary" style="padding:6px 14px;font-size:13px;" title="سحب وتحليل أحدث أخبار تليجرام الآن">↻ تحديث تليجرام</button>
+            <input id="telegram-search" type="search" placeholder="ابحث في أخبار تليجرام..." class="gov-search-input" style="width: 240px;" aria-label="بحث في أخبار تليجرام" />
+            <button id="btn-refresh-telegram" class="btn-primary" style="padding:6px 14px;font-size:13px;" title="سحب وتحليل أحدث أخبار تليجرام الآن">↻ تحديث تليجرام</button>
           </div>
         </div>
-        <div id="social-grid" class="cards-grid"></div>
+        <div id="telegram-grid" class="cards-grid"></div>
       </div>
     </div>
   </section>
+
+  <div id="event-timeline-modal" class="event-timeline-modal hidden" role="dialog" aria-modal="true" aria-labelledby="event-timeline-title">
+    <div class="event-timeline-dialog">
+      <button id="event-timeline-close" class="drawer-close" type="button" aria-label="إغلاق">✕</button>
+      <div id="event-timeline-content"></div>
+    </div>
+  </div>
 
   <footer class="footer">
     <div class="container footer-inner">
@@ -437,6 +476,6 @@
     </form>
   </aside>
 
-  <script src="/static/app.js?v=20261207_ui5"></script>
+  <script src="/static/app.js?v=20261211_light"></script>
 </body>
 </html>
